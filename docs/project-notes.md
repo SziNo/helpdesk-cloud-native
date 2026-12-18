@@ -125,3 +125,24 @@ The root README is now the **project's**: what it is, the architecture, the deci
 locally and on AWS, the CI/CD, the application's reference (variables, endpoints, tests, versions, open points).
 The platform's step-by-step guide stays in the template's README (linked). The application's history (what changed
 from the MERN version, and why) moved to [app-history.md](app-history.md).
+
+## Dependabot's first round: four pull requests, four "not like this"
+
+Right after `dependabot.yml` reached `main`, Dependabot opened four pull requests (#3-#6). None was merged:
+
+| PR  | Update                                                        | CI    | Why not                                                                                                                             |
+| --- | ------------------------------------------------------------- | ----- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| #6  | `python` 3.14.11 → 3.15.2, `uv` 0.13.15 → 0.14.0 (Dockerfile) | red   | the app requires Python 3.14 (`requires-python`, `.python-version`) and Django 5.2 supports up to 3.14; `uv` would differ from CI's |
+| #5  | `typescript` 6.0.3 → 7.0.2                                    | red   | `typescript-eslint` supports `typescript <6.1` (written down in the frontend README)                                                |
+| #4  | `django` 5.2.20 → 6.1.4                                       | green | green tests are not enough: 5.2 is the LTS line (supported until April 2028), 6.1 is not; moving off LTS is a decision, not a bump  |
+| #3  | `nginx-unprivileged` 1.30.6 → 1.31.7 (compose)                | green | 1.31 is nginx's mainline (odd minor), 1.30 the stable line                                                                          |
+
+- **The lesson:** Dependabot proposes the newest version; it knows nothing about LTS lines, peer dependencies,
+  supported runtimes or a version pinned in two files. Two of the four would have broken the build, two would
+  have changed a policy silently.
+- **The fix is in `dependabot.yml`, not in closing pull requests one by one:** `ignore` rules for what is a planned
+  upgrade: Django and TypeScript majors, Python minors, the nginx mainline. `uv` is ignored completely: it is
+  pinned in the Dockerfile AND in `app-ci.yml`, and Dependabot would change only one of them, so both are updated
+  by hand, together. Patch releases (bug and security fixes) still come every week.
+- **The pull requests were closed** with a comment that points here. A closed Dependabot PR is not reopened for the
+  same version.
