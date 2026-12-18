@@ -1,0 +1,62 @@
+[project]
+name = "helpdesk-backend"
+version = "3.0.0"
+description = "Helpdesk / support ticket app - REST API (Django + DRF + PostgreSQL)"
+readme = "README.md"
+license = "MIT"
+# Django 5.2 LTS supports Python 3.10 - 3.14; the image uses 3.14 (see .python-version)
+requires-python = "==3.14.*"
+dependencies = [
+    "django==5.2.20",
+    "djangorestframework==3.18.3",
+    "djangorestframework-simplejwt==5.5.1",
+    # The binary package bundles libpq, so the image needs no compiler and no libpq-dev
+    "psycopg[binary]==3.3.10",
+    "gunicorn==27.0.1",
+    "whitenoise==6.12.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest==9.2.0",
+    "pytest-django==4.14.0",
+    # Runs the tests in a new random order every time: proves they do not depend on order
+    "pytest-randomly==5.1.0",
+    "ruff==0.17.7",
+]
+
+# This is an application, not a library: uv only manages the virtual environment
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+DJANGO_SETTINGS_MODULE = "config.settings_test"
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+# Warnings from our own code fail the tests
+filterwarnings = ["error::DeprecationWarning:(accounts|tickets|core|config)\\..*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py314"
+extend-exclude = ["*/migrations/*"]
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "W",   # pycodestyle warnings
+    "F",   # pyflakes
+    "I",   # import order
+    "B",   # bugbear: likely bugs
+    "UP",  # newer Python syntax
+    "DJ",  # Django specific checks
+    "S",   # security (bandit)
+    "SIM", # simpler code
+    "RUF", # ruff specific
+]
+# Django's Meta / ModelAdmin class attributes are lists by convention
+ignore = ["RUF012"]
+
+[tool.ruff.lint.per-file-ignores]
+# assert and hard-coded test passwords are fine in tests
+"tests/**" = ["S101", "S105", "S106"]

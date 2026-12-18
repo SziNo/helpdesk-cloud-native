@@ -34,18 +34,27 @@ terraform.rc
 kubeconfig
 *.kubeconfig
 
-# ---------- Python (the Lambda functions of terraform/account/) ----------
+# ---------- Python (apps/backend, the Lambda functions of terraform/account/) ----------
+.venv/
 __pycache__/
 *.pyc
+.pytest_cache/
 .ruff_cache/
+.coverage
+htmlcov/
+staticfiles/
 
 # ---------- Node.js ----------
 node_modules/
 dist/
 build/
 coverage/
+*.tsbuildinfo
 npm-debug.log*
+*.log
 
-# ---------- OS ----------
+# ---------- Editors, OS ----------
+.vscode/
+.idea/
 .DS_Store
 Thumbs.db
