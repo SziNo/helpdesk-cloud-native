@@ -8,10 +8,10 @@
 #   docker run --rm --env-file .env helpdesk-backend:local python manage.py migrate
 
 # uv only copies its binary into the build stage
-FROM ghcr.io/astral-sh/uv:0.13.15 AS uv
+FROM ghcr.io/astral-sh/uv:0.14.0 AS uv
 
 # ---- 1. build: virtual environment + static files ----
-FROM python:3.14.11-slim-trixie AS build
+FROM python:3.15.2-slim-trixie AS build
 COPY --from=uv /uv /usr/local/bin/uv
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
@@ -31,7 +31,7 @@ RUN DJANGO_SECRET_KEY=build-only DB_HOST=unused DB_PORT=5432 DB_NAME=unused \
     .venv/bin/python manage.py collectstatic --noinput
 
 # ---- 2. runtime: no uv, no build tools, no cache ----
-FROM python:3.14.11-slim-trixie
+FROM python:3.15.2-slim-trixie
 ENV PATH=/app/.venv/bin:$PATH \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
