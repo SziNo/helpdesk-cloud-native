@@ -64,3 +64,28 @@ template); this file has only what the project adds.
   README, linked.
 - **Pull request #1:** the four template checks green (`terraform-plan` skipped: the CI is not connected to AWS
   yet). The template's checks do not look at the application yet: that is phase A2.
+
+## Phase A2: the application's CI
+
+`.github/workflows/app-ci.yml`, on every pull request to `main`, two jobs, both **required** checks:
+
+| Job            | Steps                                                                                                                  |
+| -------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `app-backend`  | `uv sync --frozen`, `ruff check`, `ruff format --check`, `pytest` on a PostgreSQL 18 service container, `docker build` |
+| `app-frontend` | `npm ci`, type check, ESLint, Vitest, `npm run build`                                                                  |
+
+| Decision          | Chosen                                                                                                                | Rejected                                                                                                                    |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| The test database | a `postgres:18.7-trixie` **service container** (the image of docker compose), a throw-away password                   | SQLite in CI: other SQL, other constraints; the tests would pass on something the app never runs on                         |
+| The image in a PR | `docker build` without a push: a broken Dockerfile fails in the PR                                                    | build only on `main` (phase B): the error would show up after the merge                                                     |
+| Runtimes          | `setup-uv` with the Dockerfile's uv version (it installs the Python of `.python-version`), `setup-node` from `.nvmrc` | the runner's preinstalled Node and Python: other versions than the app pins (`engine-strict=true` would even stop `npm ci`) |
+| Caches            | off (`enable-cache: false`, `package-manager-cache: false`)                                                           | a shared dependency cache: faster, but a cache written by one PR could be read by another; a minute is cheap                |
+| `paths:` filter   | none                                                                                                                  | run only when `apps/**` changes: a required check that never starts blocks a docs-only PR forever                           |
+| Actions           | pinned to a commit SHA, version in a comment (like the template's)                                                    | tags (`@v7`): a moved tag runs other code                                                                                   |
+
+- **The ruleset:** `scripts/github-setup.sh` now lists six required checks (the template's four + `app-backend`,
+  `app-frontend`). It is run again **after** the merge: a required check that no workflow on `main` produces yet
+  would block every PR, this one too.
+- **Dependabot** watches the application too: `uv` (the backend's `uv.lock`), `npm` (the frontend), `docker` (the
+  backend's base images), `docker-compose` (the local stack; PostgreSQL only within major 18, the major of RDS).
+- **Checked before the push:** `actionlint` and `zizmor` (the same as the template's `workflow-lint` job): no findings.

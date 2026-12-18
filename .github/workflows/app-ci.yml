@@ -1,0 +1,113 @@
+# Checks of the application on every pull request to main. No AWS access, no secrets.
+#   app-backend:  ruff (lint + format), the pytest suite on a real PostgreSQL 18, the production image builds
+#   app-frontend: type check, ESLint, the Vitest suite, the production build
+# Both are REQUIRED checks of the ruleset (scripts/github-setup.sh, REQUIRED_CHECKS).
+name: app-ci
+
+on:
+  pull_request:
+    branches: [main]
+    # No `paths:` filter on purpose: a required check that never starts (e.g. on a docs-only PR) would block the
+    # PR forever. Both jobs take one to two minutes.
+
+# No token rights by default; every job asks only for what it needs
+permissions: {}
+
+# A new push to the same PR cancels the old, now useless run
+concurrency:
+  group: app-ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  # ---------- Backend: the same commands as in apps/backend/README.md, "Tests" ----------
+  app-backend:
+    name: app-backend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    # A throw-away PostgreSQL, the same image as docker compose (the major version of RDS: 18).
+    # The password is not a secret: the container lives only as long as this job, and nothing outside can reach it.
+    services:
+      postgres:
+        image: postgres:18.7-trixie
+        env:
+          POSTGRES_USER: helpdesk
+          POSTGRES_PASSWORD: helpdesk
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U helpdesk"
+          --health-interval 3s
+          --health-timeout 3s
+          --health-retries 20
+    defaults:
+      run:
+        working-directory: apps/backend
+    env:
+      # The test settings accept only this kind of URL: localhost and a name with "test" (config/db_guard.py).
+      # pytest-django creates the database and drops it at the end.
+      TEST_DATABASE_URL: postgresql://helpdesk:helpdesk@localhost:5432/helpdesk_test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # uv: the same version as in the Dockerfile; it installs the Python of .python-version by itself
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.15"
+          enable-cache: false # no shared cache between pull requests: every run starts clean
+
+      - name: Dependencies (exactly the lock file)
+        run: uv sync --frozen
+
+      - name: ruff check
+        run: uv run ruff check .
+
+      - name: ruff format --check
+        run: uv run ruff format --check .
+
+      - name: pytest (real PostgreSQL)
+        run: uv run pytest
+
+      # The image the cluster will run: a broken Dockerfile fails here, not in the deployment
+      - name: docker build (production image, not pushed)
+        run: docker build --platform linux/amd64 --tag helpdesk-backend:ci .
+
+  # ---------- Frontend: the same commands as in apps/frontend/README.md, "Tests" ----------
+  app-frontend:
+    name: app-frontend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: apps/frontend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The Node version of .nvmrc (.npmrc has engine-strict=true: another major would stop npm ci)
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: apps/frontend/.nvmrc
+          package-manager-cache: false # no shared cache between pull requests
+
+      - name: npm ci (exactly the lock file)
+        run: npm ci
+
+      - name: Type check
+        run: npm run typecheck
+
+      - name: ESLint
+        run: npm run lint
+
+      - name: Vitest
+        run: npm test
+
+      # The files that will go to S3
+      - name: Production build
+        run: npm run build

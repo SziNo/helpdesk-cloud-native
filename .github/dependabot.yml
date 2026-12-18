@@ -44,11 +44,69 @@ updates:
     commit-message:
       prefix: terraform
 
-  # Container images: add this when the project has a Dockerfile (apps/ is empty in the template).
-  # - package-ecosystem: docker
-  #   directories:
-  #     - /apps/<app>
-  #   schedule:
-  #     interval: weekly
-  #   cooldown:
-  #     default-days: 7
+  # ---------- The application ----------
+  # Python packages of the backend: uv.lock (uv's own lock format)
+  - package-ecosystem: uv
+    directory: /apps/backend
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Budapest
+    cooldown:
+      default-days: 7
+    groups:
+      backend-python: # Django, DRF, gunicorn, the dev tools: ONE pull request
+        patterns: ["*"]
+    commit-message:
+      prefix: backend
+
+  # npm packages of the frontend: package-lock.json
+  - package-ecosystem: npm
+    directory: /apps/frontend
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Budapest
+    cooldown:
+      default-days: 7
+    groups:
+      frontend-npm:
+        patterns: ["*"]
+    commit-message:
+      prefix: frontend
+
+  # Base images: the backend Dockerfile (python, uv) and the local stack (postgres, nginx).
+  # postgres: only the minor and patch version; the major must stay the one of RDS (18).
+  - package-ecosystem: docker
+    directory: /apps/backend
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Budapest
+    cooldown:
+      default-days: 7
+    groups:
+      backend-images:
+        patterns: ["*"]
+    commit-message:
+      prefix: backend
+  - package-ecosystem: docker-compose
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Budapest
+    cooldown:
+      default-days: 7
+    ignore:
+      - dependency-name: postgres
+        update-types: ["version-update:semver-major"] # the major follows RDS, changed by hand together with it
+    groups:
+      local-stack:
+        patterns: ["*"]
+    commit-message:
+      prefix: local
