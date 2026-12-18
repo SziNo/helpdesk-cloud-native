@@ -28,6 +28,26 @@ template); this file has only what the project adds.
 3. **The source application:** `helpdesk-project`, exported with `git archive` (only the committed files: no
    `.env`, no `node_modules`, no `.venv`), after a check that no secret-like file is tracked.
 
+## The plan: phases
+
+**Offline first, then live in one go.** Phases B-G are code: checked by CI and local tools (`terraform validate`,
+`kubectl kustomize`, `actionlint`), no AWS cost. Phase H builds everything on AWS and runs it end to end, like the
+template's live tests: one session pays for the cluster once, and the problems show up together, in the order a
+real deployment meets them. _Alternative:_ a live run after every phase: more sessions, the cluster paid many times,
+and the parts never tested together until the end.
+
+| Phase | What                                                                                                                                                                                                                                                                                                                                                                                  | Done when                                                                             |
+| ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| A     | the application, the local stack, the repository settings, the app's CI                                                                                                                                                                                                                                                                                                               | 6 required checks green, 127 + 32 tests in CI                                         |
+| B     | B1 the tfvars of bootstrap, infra, platform · B2 `cost-estimate.sh` · B3 `github-setup.sh` again (variables) · B4 the caller workflow `app-backend.yml` → `ecr-push.yml`                                                                                                                                                                                                              | the workflow passes `workflow-lint`; the estimate is known                            |
+| C     | `terraform/app`: C1 the root (state key, providers, reads the platform's VPC, subnets, cluster) · C2 RDS · C3 the bucket + CloudFront + function + origin header · C4 the secrets (Secrets Manager, write-only: not in the state) · C5 the IAM roles (deploy, frontend upload, the ESO's Pod Identity) · C6 `apply-all.sh`, `teardown.sh`, `cost-estimate.sh`, the CI `validate` loop | `terraform validate` in CI; the teardown order written down                           |
+| D     | D1 the External Secrets Operator (Helm, in `terraform/app`) · D2 the `SecretStore` and the `ExternalSecret`                                                                                                                                                                                                                                                                           | rendered and validated without a cluster                                              |
+| E     | `k8s/apps/helpdesk/` with Kustomize: namespace label, ConfigMap, ServiceAccount, migration Job, Deployment (probes, requests, security context), Service, HTTPRoute (header match), PodDisruptionBudget, HPA                                                                                                                                                                          | `kubectl kustomize` + a schema check in CI (a new required check)                     |
+| F     | `deploy.yml`: F1 backend (image tag = commit SHA, migration Job, rollout, wait) · F2 frontend (build, S3 upload in the right order, invalidation) · F3 the `production` approval                                                                                                                                                                                                      | `workflow-lint` green; the steps dry-run where possible                               |
+| G     | a Grafana dashboard from the app's logs (LogQL: requests, status codes, latency, errors), as a ConfigMap                                                                                                                                                                                                                                                                              | the JSON loads in a local Grafana or is checked by its schema                         |
+| H     | live: H1 platform + app root · H2 the image push · H3 deploy · H4 the app in the browser, the admin · H5 the bypass test, the logs, the dashboard · H6 teardown · H7 the bill                                                                                                                                                                                                         | everything works from the browser; nothing left after the teardown; the cost per hour |
+| I     | the findings here, the README final, the project in the template's table                                                                                                                                                                                                                                                                                                              | merged                                                                                |
+
 ## Starting point
 
 - **The application** comes from `helpdesk-project`, a rewrite of an earlier MERN app (same features, new stack),
@@ -89,3 +109,19 @@ template); this file has only what the project adds.
 - **Dependabot** watches the application too: `uv` (the backend's `uv.lock`), `npm` (the frontend), `docker` (the
   backend's base images), `docker-compose` (the local stack; PostgreSQL only within major 18, the major of RDS).
 - **Checked before the push:** `actionlint` and `zizmor` (the same as the template's `workflow-lint` job): no findings.
+
+**Results (pull request #2):** `app-backend` 36 s (ruff clean, **127 passed** on PostgreSQL 18.7, the image built),
+`app-frontend` 25 s (**10 test files, 32 tests** passed, the build). Then `./scripts/github-setup.sh` again: the
+ruleset `protect-main` now requires the six checks (checked with `gh api .../rulesets/<id>`).
+
+**Why the ruleset only after the merge:** a required check turns green only when a workflow produces it. Before the
+merge `app-ci.yml` existed only on the PR's branch: any other pull request started from the old `main` (a
+Dependabot one, say) would wait forever for `app-backend` and `app-frontend`. The rule: the workflow on `main`
+first, then make its checks required.
+
+## The README and the app's history
+
+The root README is now the **project's**: what it is, the architecture, the decisions, the roadmap, how to run it
+locally and on AWS, the CI/CD, the application's reference (variables, endpoints, tests, versions, open points).
+The platform's step-by-step guide stays in the template's README (linked). The application's history (what changed
+from the MERN version, and why) moved to [app-history.md](app-history.md).
