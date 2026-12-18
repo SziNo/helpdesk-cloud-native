@@ -1,550 +1,317 @@
-# EKS Platform Template
+# Helpdesk, cloud native
 
-A reusable, production-style **Amazon EKS platform** built with Terraform, designed as a **GitHub template repository**.
-Create a new repo from it, add your application, and deploy it to a ready platform.
-Built step by step as a learning and portfolio project, with a focus on **understanding AWS and Kubernetes permissions**.
+A helpdesk / support ticket app (customers open tickets for their Apple products, staff answer in the Django admin),
+running on **Amazon EKS**: built from [eks-platform-template](https://github.com/SziNo/eks-platform-template), the
+platform that gives the cluster, the networking, the permissions, observability and the CI/CD patterns. This
+repository adds the application and everything it needs around it: a managed database, a CDN for the frontend, the
+secrets, the deployment pipeline.
 
-> **Status:** the template code is complete: phases 0-9, the lifecycle scripts and the docs. Every phase ran live,
-> the optional observability and GitOps stacks in live test 2. See the roadmap below.
+> **Status:** phase A of the roadmap below: the application is in, the AWS parts follow phase by phase.
 
-## Projects built from this template
+| Part     | Stack                                                                                                      |
+| -------- | ---------------------------------------------------------------------------------------------------------- |
+| Backend  | Python 3.14, Django 5.2 LTS, Django REST Framework, simplejwt, gunicorn ([README](apps/backend/README.md)) |
+| Frontend | React 19, TypeScript (strict), Vite, Redux Toolkit ([README](apps/frontend/README.md))                     |
+| Database | PostgreSQL 18: Amazon RDS in AWS, a `postgres` container locally                                           |
+| Platform | EKS, Karpenter (spot), Envoy Gateway, Prometheus, Grafana, Loki: from the template                         |
 
-| Project                                | What it adds on the platform                                                                 | Stack                                    | Status  |
-| -------------------------------------- | -------------------------------------------------------------------------------------------- | ---------------------------------------- | ------- |
-| `helpdesk-cloud-native`                | a ticketing app as containers: images pushed by CI (keyless), its database, observability on | TypeScript frontend, Django, PostgreSQL  | next    |
-| Internal knowledge base with AI search | search in the company's documents by meaning (embeddings), with a swappable AI provider      | FastAPI, React, PostgreSQL with pgvector | planned |
+## Architecture
 
-Links follow when the repositories are public.
+```text
+  browser ── HTTPS ──► CloudFront (one domain, HTTPS)
+                         │
+                         ├── /api/* ──► NLB ──► Envoy Gateway ──► backend pods ──► RDS PostgreSQL 18
+                         │              (the platform's)          (gunicorn :8080)   (private subnets)
+                         │              the HTTPRoute matches only requests with
+                         │              CloudFront's secret header
+                         │
+                         └── default ─► S3 bucket: index.html + assets/
+                                        (private, Origin Access Control; a CloudFront Function
+                                        sends app routes like /tickets to index.html)
 
-## How it was built
+  Secrets:     AWS Secrets Manager → External Secrets Operator (Pod Identity, read-only) → a Kubernetes Secret
+  Migrations:  a Kubernetes Job before every rollout, never at pod start
+  Deployment:  GitHub Actions (push), no long-lived keys: OIDC roles, cluster access for ONE namespace
+  Logs:        JSON to stdout → Alloy → Loki → Grafana
+```
 
-Step by step, together with Claude (Anthropic's AI assistant) in a chat, deliberately **not** with Claude Code: no
-agent wrote the repository for me. Every piece was planned and discussed first; then I put it in place, ran it,
-read the plans and the errors, and checked it, one part at a time, like a puzzle. The goal was to understand every
-line, not only to have it. Every decision with its alternatives is in [docs/notes.md](docs/notes.md), and every
-phase was tested on a real AWS account (twice end to end, with the bills).
+The frontend calls relative `/api/...` paths: one domain, no CORS, no API URL in the build.
 
-## What the platform includes
+## Decisions
 
-- **Infrastructure as Code:** Terraform with remote state in S3, split into separate roots and reusable modules
-- **EKS access the modern way:** access entries instead of the `aws-auth` ConfigMap
-- **Least-privilege pod permissions:** EKS Pod Identity for every component that calls AWS
-- **Platform add-ons:** AWS Load Balancer Controller, Karpenter, Gateway API (Envoy Gateway), EBS CSI driver with a
-  default gp3 StorageClass, metrics-server
-- **Observability (optional, a toggle):** Prometheus and Grafana for metrics, Loki and Alloy for logs
-- **GitOps (optional, a toggle):** Argo CD deploys the project's applications from git (`k8s/apps/`), each in its
-  own namespace, never into the platform's
-- **Keyless CI/CD:** GitHub Actions with OIDC federation (no long-lived AWS keys)
+The reasons, with the alternatives, are in [docs/project-notes.md](docs/project-notes.md). In short:
+
+| Question                | Chosen                                                    | Instead of                                        |
+| ----------------------- | --------------------------------------------------------- | ------------------------------------------------- |
+| Deployment              | push: GitHub Actions applies the manifests                | GitOps (Argo CD): the next project shows that one |
+| Database                | Amazon RDS for PostgreSQL 18                              | PostgreSQL in the cluster (a StatefulSet)         |
+| Secrets in the cluster  | External Secrets Operator, from AWS Secrets Manager       | a Kubernetes Secret written by Terraform          |
+| Only through CloudFront | a secret header from CloudFront, matched by the HTTPRoute | a CloudFront VPC origin with an internal NLB      |
+| Manifests               | Kustomize (built into `kubectl`)                          | a Helm chart                                      |
 
 ## Repository structure
 
 ```text
-terraform/
-├── bootstrap/     S3 bucket for the Terraform remote state (its own small, local state)
-├── infra/         VPC, EKS cluster, node groups, IAM, access entries, add-ons, ECR, GitHub OIDC roles
-├── platform/      In-cluster add-ons (Helm): LB Controller, Karpenter, Gateway API (Envoy Gateway), gp3 StorageClass,
-│                  optional observability (Prometheus, Grafana, Loki, Alloy) and GitOps (Argo CD)
-├── account/       Optional cost guardian: budget, anomaly detection, leftover check, AI cost summary (local
-│                  state; set up once, the teardown does not remove it)
-└── modules/       Shared modules used by more than one root: pod-identity-role (AWS permissions for a
-                   ServiceAccount), node-role (IAM role of a group of nodes)
-apps/              Empty in the template: your application goes here
-k8s/apps/          Your applications' Kubernetes manifests, one folder per app (Argo CD deploys them: see its README)
-.github/workflows/ CI/CD: checks + plan on pull requests, apply with approval, reusable ECR image push
-scripts/           The whole lifecycle: github-setup, cost-estimate, apply-all, github-ci-secrets, smoke-test, teardown,
-                   cost-guardian
-docs/              Learning: the learning path (README), guides, notes, the permissions guide, check questions
+apps/
+├── backend/           Django API + its Dockerfile (the image for EKS)
+└── frontend/          React app, built to static files (for S3)
+docker-compose.yml     the whole app locally: postgres + migrate + backend + gateway
+gateway/nginx.conf     the local stand-in for CloudFront (compose only)
+terraform/             bootstrap, infra, platform, account: from the template (app: the project's AWS parts, phase C)
+k8s/                   the Kubernetes manifests (phase E)
+scripts/               the template's lifecycle scripts (build, check, destroy, cost)
+.github/workflows/     the template's CI + the app's CI and deployment
+docs/                  project-notes.md (this project's decisions) + the template's learning material
 ```
-
-Three separate Terraform roots for the environment, applied in this order: `bootstrap` → `infra` → `platform`
-(destroyed in reverse). A fourth, `account`, is independent of them: set up once, it stays (step 9).
-
-## Quick start
-
-For someone who has done it before. Every step is explained below.
-
-```bash
-gh repo create <owner>/<new-repo> --public --template SziNo/eks-platform-template --clone && cd <new-repo>
-for root in bootstrap infra platform; do cp terraform/$root/terraform.tfvars.example terraform/$root/terraform.tfvars; done
-# fill in the three terraform.tfvars files (step 3)
-./scripts/cost-estimate.sh         # what these settings cost per hour (no AWS call)
-./scripts/github-setup.sh          # repository settings, once per repo
-./scripts/apply-all.sh             # build (asks before every apply; answer "y" to connect GitHub Actions)
-./scripts/smoke-test.sh            # check
-./scripts/teardown.sh              # destroy everything
-```
-
-## Step by step, on your AWS account
-
-### 0. What you need
-
-**An AWS account and an identity with admin rights.** The scripts create IAM roles, a VPC, an EKS cluster and an
-OIDC trust for GitHub, so the identity needs `AdministratorAccess` (or an equally wide SSO permission set). Do not
-use the root user: create an IAM user with MFA, or use IAM Identity Center (SSO).
-
-**Cost.** While it runs, the environment is billed by the hour, and always finish with `./scripts/teardown.sh`.
-`./scripts/cost-estimate.sh` reads your tfvars and prints the estimate line by line (no AWS call; `apply-all.sh`
-shows it before it asks). The prices are eu-west-1, measured from the bill of live test 2 (Cost Explorer by usage
-type: 1.52 USD for 2 h 19 min, everything on):
-
-| Part                                            | USD per hour         | Depends on                                        |
-| ----------------------------------------------- | -------------------- | ------------------------------------------------- |
-| EKS control plane                               | 0.100                | always                                            |
-| 2 system nodes (t3.medium, on-demand) + disks   | 0.097                | always                                            |
-| Gateway: NLB + one public IPv4 per zone         | 0.040 (3 zones)      | always                                            |
-| NAT gateway + its public IPv4                   | 0.053 **each**       | `az_count`, or 1 with `single_nat_gateway = true` |
-| Karpenter                                       | 0 without a workload | `enable_karpenter`                                |
-| Observability: 1 spot node + 2 × 10 GB gp3      | ~0.039               | `enable_observability` (needs Karpenter)          |
-| GitOps: 1 spot node                             | ~0.037               | `enable_gitops` (needs Karpenter)                 |
-| Your apps' Karpenter nodes (`--app-nodes N`)    | ~0.037 each          | your workload                                     |
-| Once per build: images through the NAT (4-9 GB) | 0.19-0.43 (once)     | the number of images and node replacements        |
-
-| Setting                         | USD per hour | A day if forgotten |
-| ------------------------------- | ------------ | ------------------ |
-| everything on, 3 NAT gateways   | ~0.47        | ~11.3              |
-| observability, no GitOps, 1 NAT | ~0.33        | ~7.9               |
-| the base only, 1 NAT            | ~0.29        | ~7.0               |
-
-The NAT gateways are the biggest switch: one instead of three saves ~0.11 USD an hour (no zone redundancy, fine for
-a test). Other regions differ by a few percent; the spot price moves a little every hour. The cost guardian (step 9)
-mails you if an environment is left running.
-
-**Spot instances** need the account-wide service-linked role `AWSServiceRoleForEC2Spot` once. Without it Karpenter
-silently launches on-demand nodes only (more expensive). `apply-all.sh` checks it and offers to create it (free).
-
-**Service quotas** (new or small accounts can have lower limits). The defaults are usually enough; check them once:
-
-```bash
-# Elastic IPs per region: one per NAT gateway (3 with az_count = 3)
-aws service-quotas get-service-quota --service-code ec2 --quota-code L-0263D0A3 --query Quota.Value
-# vCPUs of running on-demand standard instances (system nodes + Karpenter on-demand)
-aws service-quotas get-service-quota --service-code ec2 --quota-code L-1216C47A --query Quota.Value
-# vCPUs of spot instances (Karpenter spot)
-aws service-quotas get-service-quota --service-code ec2 --quota-code L-34B43A08 --query Quota.Value
-```
-
-**A shared AWS account** (e.g. a team or learning account in an AWS Organization) works too:
-
-| Shared with others                         | What to do                                                                                                                                                            |
-| ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| IAM names, S3 bucket names                 | pick a `project_name` nobody else uses (every name starts with it)                                                                                                    |
-| the GitHub OIDC provider (one per account) | `aws iam list-open-id-connect-providers`: if it exists, `create_github_oidc_provider = false`; our destroy never deletes it                                           |
-| quotas (e.g. 5 Elastic IPs per region)     | a region the others do not use is the simplest; `apply-all.sh` checks the free Elastic IPs before the apply                                                           |
-| "whose resource is this?"                  | `owner`: an `Owner` tag on everything, also on what the controllers create; `teardown.sh` checks only `Project` + `Owner`                                             |
-| the bill and the permissions               | an account-wide budget would watch everyone. Organization policies (SCPs) can deny actions: check with the IAM policy simulator (`aws iam simulate-principal-policy`) |
-
-**A GitHub account** (the repo is created there; the CI is GitHub Actions).
-
-**Tools** on your machine (Linux, macOS or WSL):
-
-| Tool                                     | Version                                          | Install                                                                                                | Check                      |
-| ---------------------------------------- | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------ | -------------------------- |
-| Terraform                                | 1.16.x (the CI uses 1.16.4)                      | [developer.hashicorp.com/terraform/install](https://developer.hashicorp.com/terraform/install)         | `terraform version`        |
-| AWS CLI                                  | v2                                               | [AWS CLI install guide](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html) | `aws --version`            |
-| kubectl                                  | within one minor version of `kubernetes_version` | [kubernetes.io/docs/tasks/tools](https://kubernetes.io/docs/tasks/tools/)                              | `kubectl version --client` |
-| Helm                                     | 3.x (the CI uses 3.22.1)                         | [helm.sh/docs/intro/install](https://helm.sh/docs/intro/install/)                                      | `helm version`             |
-| GitHub CLI                               | 2.x                                              | [cli.github.com](https://cli.github.com/)                                                              | `gh --version`             |
-| jq, curl, git                            | any recent                                       | Ubuntu / WSL: `sudo apt install -y jq curl git`                                                        | `jq --version`             |
-| optional: actionlint, zizmor, shellcheck |                                                  | see [docs/notes.md](docs/notes.md), phase 6                                                            | the same linters as in CI  |
-
-### 1. Log in
-
-```bash
-# AWS: an IAM user with access keys ...
-aws configure                       # region: the one you will use, e.g. eu-west-1
-# ... or IAM Identity Center (SSO)
-aws configure sso && aws sso login --profile <profile> && export AWS_PROFILE=<profile>
-
-aws sts get-caller-identity         # who you are: this ARN goes into cluster_admin_principal_arns (step 3)
-
-# GitHub
-gh auth login                       # HTTPS, log in with a browser
-gh auth status
-```
-
-### 2. Create your repo from the template
-
-```bash
-gh repo create <owner>/<new-repo> --public --template SziNo/eks-platform-template --clone
-cd <new-repo>
-```
-
-The new repo has the code and the history of one commit, but **none of the settings** (step 4 adds them).
-`--private` works too; some protections (e.g. required reviewers on environments) need a paid GitHub plan
-for private repos.
-
-### 3. Fill in your values
-
-```bash
-for root in bootstrap infra platform; do
-  cp terraform/$root/terraform.tfvars.example terraform/$root/terraform.tfvars   # git-ignored
-done
-```
-
-Every value is explained in the `.example` files. The ones that are different for everyone:
-
-| Value                          | Where                                 | How to get it                                                                                                                                                                                                                                                                |
-| ------------------------------ | ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `project_name`, `region`       | all three tfvars                      | your choice; must be the same everywhere (`apply-all.sh` checks it). Lowercase, short: it prefixes resource names                                                                                                                                                            |
-| `owner`                        | all three tfvars                      | a short handle (not an e-mail), the same everywhere: the `Owner` tag on every resource, also on what the controllers create (Karpenter instances, load balancers, volumes). In a shared AWS account it shows whose they are                                                  |
-| `public_access_cidrs`          | `terraform/infra/terraform.tfvars`    | your public IP as `/32`: `curl -s https://checkip.amazonaws.com`. The EKS API accepts only this (`apply-all.sh` checks it)                                                                                                                                                   |
-| `cluster_admin_principal_arns` | `terraform/infra/terraform.tfvars`    | `aws sts get-caller-identity --query Arn --output text`. SSO: use the role ARN **without** the `aws-reserved/sso.amazonaws.com/...` path                                                                                                                                     |
-| `kubernetes_version`           | `terraform/infra/terraform.tfvars`    | a version in standard support: ``aws eks describe-cluster-versions --query 'clusterVersions[?versionStatus==`STANDARD_SUPPORT`].clusterVersion'``                                                                                                                            |
-| `github_oidc_subject_prefix`   | `terraform/infra/terraform.tfvars`    | YOUR new repo as GitHub writes it into its OIDC tokens: `gh api repos/<owner>/<repo>/actions/oidc/customization/sub --jq '.sub_claim_prefix // "repo:<owner>/<repo>"'`. New repos: `repo:owner@<id>/repo@<id>`. The CI roles trust only this repo (`apply-all.sh` checks it) |
-| `create_github_oidc_provider`  | `terraform/infra/terraform.tfvars`    | one GitHub OIDC provider per AWS account: `aws iam list-open-id-connect-providers`. Listed `token.actions.githubusercontent.com` → `false`, else `true`                                                                                                                      |
-| `state_bucket_name`            | `terraform/infra/terraform.tfvars`    | `<project_name>-tfstate-<account_id>-<region>`; account ID: `aws sts get-caller-identity --query Account --output text`                                                                                                                                                      |
-| `ecr_repositories`             | `terraform/infra/terraform.tfvars`    | one per container image, e.g. `["backend", "frontend"]`; a test run: `["app"]`                                                                                                                                                                                               |
-| `ecr_force_delete`             | `terraform/infra/terraform.tfvars`    | `true` for short-lived test environments (teardown deletes the images too)                                                                                                                                                                                                   |
-| `cluster_name`                 | `terraform/platform/terraform.tfvars` | `<project_name>-eks`                                                                                                                                                                                                                                                         |
-
-`backend.hcl` is written by `apply-all.sh`: nothing to copy.
-
-Optional parts are switched on in `terraform/platform/terraform.tfvars`: `enable_karpenter`, then
-`enable_observability` and `enable_gitops` (both need Karpenter: they run on Karpenter nodes, the system nodes have no
-room for them). With GitOps, `gitops.repo_url` is YOUR repo, public, as an `https://` URL.
-
-### 4. Repository settings (once per repo)
-
-**Settings are not copied from a template.** The script is idempotent: safe to run again any time.
-
-```bash
-./scripts/github-setup.sh
-```
-
-| What                     | Setting                                                                                                                                                                            |
-| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Security                 | secret scanning + push protection, Dependabot alerts + security updates                                                                                                            |
-| Actions                  | `GITHUB_TOKEN` read-only by default; fork pull requests need approval                                                                                                              |
-| Ruleset `protect-main`   | no deletion, no force push, pull request required (squash merge), required checks: `terraform-checks`, `helm-charts`, `workflow-lint`, `terraform-plan`, branch must be up to date |
-| Environment `production` | you as required reviewer, no admin bypass, only `main` may deploy                                                                                                                  |
-| Variables                | `AWS_REGION`, `PROJECT_NAME` (from `terraform/infra/terraform.tfvars`)                                                                                                             |
-
-It prints the result at the end. If the fork approval cannot be set through the API, it says so: then Settings →
-Actions → General → Approval for running fork pull request workflows → Require approval for all external contributors.
-
-From now on `main` accepts changes only through pull requests: commit on a branch, `gh pr create`, merge when green.
-
-### 5. Build the environment
-
-```bash
-./scripts/apply-all.sh
-```
-
-| Phase          | What happens                                                                                                                                                                      | Time                               |
-| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------- |
-| checks         | tools, the three tfvars, same project, owner and region, your IP, your identity, free Elastic IPs, the spot role, the CI copy of the tfvars; then the cost estimate: `y` to go on | seconds                            |
-| bootstrap      | the S3 bucket for the Terraform state: plan → `y` → apply. Then `backend.hcl` is written, the other roots switch to it                                                            | ~1 min                             |
-| infra          | VPC, EKS, the system node group, access entries, add-ons, ECR, the GitHub CI roles: plan → `y` → apply; kubectl configured, waits for the nodes                                   | ~20 min                            |
-| GitHub Actions | `y` connects the CI now (step 6), `n` skips it                                                                                                                                    | ~1 min                             |
-| platform       | LB controller, Karpenter, Envoy Gateway, gp3, observability and Argo CD if on: plan → `y` → apply; waits for the components                                                       | ~5-8 min (more with observability) |
-| summary        | nodes, pods that are not running (should be none), the Gateway address                                                                                                            |                                    |
-
-Read each plan before you type `y`: Enter alone means NO. If something fails, fix it and run the script again:
-what already exists is not created twice.
-
-### 6. GitHub Actions (optional)
-
-If you skipped it in step 5:
-
-```bash
-./scripts/github-ci-secrets.sh      # the secrets from the Terraform outputs and your tfvars, then CI_AWS_ENABLED=true
-```
-
-The secrets are a **copy** of your local values: run it again after you change `terraform/infra/terraform.tfvars`.
-Only the infra root is applied by CI; `terraform/platform` stays local (the EKS API accepts only your IP).
-
-**Test the whole path once** with a change that changes nothing:
-
-```bash
-git switch -c test/ci
-echo "# CI test" >> terraform/infra/main.tf
-git commit -am "test: CI path" && git push -u origin test/ci
-gh pr create --base main --title "test: CI path" --body "A comment only: the plan must show no changes."
-sleep 15 && gh pr checks --watch                       # 4 green checks; terraform-plan now really runs
-gh run view $(gh run list --branch test/ci --limit 1 --json databaseId --jq '.[0].databaseId')   # the plan summary
-gh pr merge --squash --delete-branch                   # gate 1: you merge
-
-# gate 2: the apply job waits for your approval
-sleep 15
-run_id=$(gh run list --workflow terraform-apply.yml --limit 1 --json databaseId --jq '.[0].databaseId')
-env_id=$(gh api "repos/<owner>/<repo>/environments/production" --jq .id)
-gh api -X POST "repos/<owner>/<repo>/actions/runs/$run_id/pending_deployments" \
-  -F "environment_ids[]=$env_id" -f state=approved -f comment="reviewed"
-gh run watch "$run_id"                                 # plan: no changes, the apply step is skipped
-git switch main && git pull
-```
-
-(Approving in the browser works too: the run's page → Review deployments.)
-
-### 7. Check that the platform works
-
-```bash
-./scripts/smoke-test.sh             # or: --skip-karpenter (no extra EC2 node)
-```
-
-| Test                                                                                          | Proves                                      |
-| --------------------------------------------------------------------------------------------- | ------------------------------------------- |
-| HTTP 200 through the Gateway                                                                  | Gateway → Envoy → NLB (LB controller) → pod |
-| a route from a namespace without `gateway-access=true` is refused                             | the Gateway's namespace isolation           |
-| a pod writes to a PVC                                                                         | gp3 StorageClass, EBS CSI driver            |
-| a pod that only fits on a Karpenter node runs                                                 | Karpenter launches nodes                    |
-| you are cluster admin; a ServiceAccount without RBAC cannot read secrets                      | access entries, RBAC                        |
-| `kubectl top nodes` returns values                                                            | metrics-server (the HPA's source)           |
-| Prometheus scrapes targets, Loki has logs, Grafana answers (only with `enable_observability`) | the observability stack                     |
-| Argo CD answers, its ApplicationSet reads your repo (only with `enable_gitops`)               | Argo CD, the repo URL                       |
-
-Everything runs in temporary namespaces and is deleted at the end. `kubectl` works too: `kubectl get pods -A`.
-
-With `enable_observability = true`, Grafana is reachable only from your machine (no load balancer, no public URL):
-
-```bash
-terraform -chdir=terraform/platform output -raw grafana_admin_password   # the password (user: admin)
-kubectl -n monitoring port-forward svc/kube-prometheus-stack-grafana 3000:80
-# open http://localhost:3000; Loki is already added as a data source (Explore -> Loki)
-```
-
-With `enable_gitops = true`, the Argo CD UI the same way (the commands are also Terraform outputs):
-
-```bash
-kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.password}' | base64 -d; echo   # user: admin
-kubectl -n argocd port-forward svc/argo-cd-argocd-server 8080:80
-# open http://localhost:8080; every folder of k8s/apps/ is an application here
-```
-
-### 8. Destroy everything
-
-```bash
-./scripts/teardown.sh
-```
-
-Type the project name once, then it runs on its own (~20-25 minutes): GitHub CI off, the Argo CD applications (if on:
-otherwise Argo CD would recreate what is deleted next), project namespaces (volumes, load balancers), Karpenter nodes,
-the Gateway (the LB controller deletes its load balancer and security groups), `platform` (with the observability
-volumes, if on), `infra`, the state bucket. At the end it checks what could still cost money (instances, volumes, NAT
-gateways, Elastic IPs, load balancers). Your local files stay ready for the next run.
-
-### 9. Cost guardian (optional, once)
-
-A safety net for the money that stays when the environment is gone: `terraform/account/`, outside `apply-all.sh`
-and `teardown.sh`.
-
-| Part              | What it does                                                                                                                        | Toggle                   |
-| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------- | ------------------------ |
-| budget            | a monthly limit of the project's costs; mails at 50, 80, 100 % and when the forecast passes the limit                               | `enable_budget`          |
-| anomaly detection | a daily mail if costs are unusually high                                                                                            | `enable_anomaly_monitor` |
-| leftover check    | every hour: a mail if a cluster runs longer than `leftover_max_hours`, or billed resources are left without a cluster               | `enable_leftover_check`  |
-| AI summary        | every Monday: the costs of two weeks by service, summarized by a model on Amazon Bedrock (test the model first: see the `.example`) | `enable_cost_ai_summary` |
-
-**Own account or shared account: `cost_scope`.** One switch decides how the budget, the anomaly monitor and the AI
-summary find the project's costs:
-
-| `cost_scope` | Account                                                                 | The costs of the project are                | Anomaly monitor                                                            |
-| ------------ | ----------------------------------------------------------------------- | ------------------------------------------- | -------------------------------------------------------------------------- |
-| `"tag"`      | your own account, or the management account of an AWS Organization      | the `Project` tag (this root activates it)  | the project only: fine to switch on                                        |
-| `"region"`   | a member account of an Organization (a shared learning or work account) | the region (it must be used by nobody else) | the WHOLE account, one per account: leave `enable_anomaly_monitor = false` |
-
-Which one you need: `aws ce list-cost-allocation-tags --tag-keys Project`; an `AccessDeniedException` ("Linked account
-doesn't have access to cost allocation tags") means `"region"`. With `"tag"` on a brand-new account the tag has to
-appear in the billing data first: run an environment once, wait a day, then apply. The leftover check works the same
-in both: it reads the tags of the running resources, and those need no activation.
-
-```bash
-cp terraform/account/terraform.tfvars.example terraform/account/terraform.tfvars   # fill in, cost_scope included
-./scripts/cost-guardian.sh apply     # plan -> y/N -> apply
-# confirm the subscription in the mail AWS sends, then:
-./scripts/cost-guardian.sh test      # the Lambda functions send a mail now
-```
-
-Budgets and anomaly detection work on billing data (hours late); the leftover check looks at what is running (within
-an hour). Cost: a few cents a month (Lambda, one Cost Explorer request a week, the model).
-
-### Working locally without a remote state
-
-Before the first `apply-all.sh`, or after a teardown, there is no state bucket. To plan anyway:
-
-```bash
-cd terraform/infra                                     # or terraform/platform
-cp backend_override.tf.example backend_override.tf     # teardown.sh does this for you
-terraform init -reconfigure
-terraform plan
-```
-
-**Plan only, never apply in this mode:** a local state next to the real one in S3 would create everything twice.
-`apply-all.sh` removes `backend_override.tf` (and stops if a local state has resources in it).
-`validate` needs neither: `terraform init -backend=false && terraform validate`.
-
-### When something goes wrong
-
-| Symptom                                                            | Likely cause                                                                                                                                     | Fix                                                                                                                                                                                    |
-| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `apply-all.sh`: your IP is not in `public_access_cidrs`            | your public IP changed                                                                                                                           | update `public_access_cidrs`, run again (and `github-ci-secrets.sh` if CI is connected)                                                                                                |
-| `kubectl`: `You must be logged in to the server (Unauthorized)`    | your identity has no access entry                                                                                                                | your ARN in `cluster_admin_principal_arns` (SSO: without the `aws-reserved/...` path), apply infra                                                                                     |
-| infra apply: `EntityAlreadyExists` for the OIDC provider           | the account already has one                                                                                                                      | `create_github_oidc_provider = false`                                                                                                                                                  |
-| infra apply: Elastic IP or vCPU limit exceeded                     | service quota (step 0)                                                                                                                           | request an increase, or `az_count = 2` / `single_nat_gateway = true` for a test                                                                                                        |
-| teardown: repository not empty (ECR)                               | images and `ecr_force_delete = false`                                                                                                            | delete the images, or set it to `true` before the teardown                                                                                                                             |
-| teardown: the VPC delete runs for many minutes                     | security groups of the LB controller (`k8s-...`) left in the VPC                                                                                 | `teardown.sh` waits for them and deletes the rest; by hand: `aws ec2 describe-security-groups --filters Name=tag:elbv2.k8s.aws/cluster,Values=<cluster>`, then `delete-security-group` |
-| a PVC stays `Pending`: `no storage class is set`                   | no default StorageClass (newer EKS versions do not mark gp2 as default)                                                                          | the platform root creates `gp3` as the default: apply `platform`, check with `kubectl get storageclass`                                                                                |
-| CI plan: `Not authorized to perform sts:AssumeRoleWithWebIdentity` | `github_oidc_subject_prefix` is not what the repo sends (e.g. the immutable `owner@id/repo@id` form), or the job's `sub` does not match the role | set it from `gh api .../actions/oidc/customization/sub`, apply infra, run `github-ci-secrets.sh`; see docs/notes.md, phase 6 (OIDC `sub` table)                                        |
-| `gh pr checks`: no checks reported                                 | GitHub needs a few seconds                                                                                                                       | `sleep 15` and again                                                                                                                                                                   |
-
-More in [docs/notes.md](docs/notes.md): every phase lists its traps and useful commands.
-
-### Day to day without the browser
-
-```bash
-gh pr create --base main --title "..." --body "..."
-sleep 15 && gh pr checks --watch
-gh pr merge --squash --delete-branch
-gh run list --limit 10
-gh run view <run-id> --log-failed
-gh secret list; gh variable list
-```
-
-More in [docs/notes.md](docs/notes.md) (phase 6, "Useful commands").
-
-## Building a project on this template
-
-### Steps
-
-1. **Create the project repo and run steps 1-4 above.** The platform is the same for every project; only the
-   values in the tfvars differ (`project_name`, `ecr_repositories`, ...).
-2. **Decide the stack and the AWS services** the app needs (database, buckets, queues, e-mail, ...). Write the
-   decisions down, like `docs/notes.md` does (alternatives and why).
-3. **Application code** in `apps/<app>/`, one folder per container image, each with a `Dockerfile`.
-   Add every `<app>` to `ecr_repositories`.
-4. **Image builds:** a caller workflow per app (below). The image tag is the git commit SHA.
-5. **Project AWS resources** (database, buckets, queues, their security groups) in a **new root**, e.g.
-   `terraform/app/`: copy the shape of `terraform/infra/` (`versions.tf` with `backend "s3"` and its own
-   `key = "app/terraform.tfstate"`, `providers.tf`, variables, `terraform.tfvars.example`). A separate root keeps
-   the platform untouched and can be destroyed alone. Add it to `apply-all.sh` / `teardown.sh` (after platform /
-   before platform) and to the `validate` loop of `terraform-pr.yml`.
-6. **AWS permissions for the pods** in that root: one `terraform/modules/pod-identity-role` call per ServiceAccount,
-   with only the actions and resources that app needs (no `*`).
-7. **Kubernetes manifests** in `k8s/apps/<app>/` (the folder name is the namespace): Deployment (resource
-   requests, liveness/readiness probes), Service, HTTPRoute to the Gateway `public` in namespace `gateway`,
-   the ServiceAccount whose name matches the Pod Identity association. No `namespace:` and no Namespace object:
-   the rules are in [k8s/apps/README.md](k8s/apps/README.md).
-8. **Deploy:** with `enable_gitops = true` a commit is enough: Argo CD creates the namespace (labeled
-   `gateway-access=true`) and keeps it in sync with git; CI writes the new image tag (the commit SHA) into the
-   manifests. Without GitOps: `kubectl create namespace <app>`, `kubectl label namespace <app> gateway-access=true`,
-   `kubectl apply -n <app> -f k8s/apps/<app>/`.
-9. **Team access** (optional): `namespace_editors` in `terraform/infra/terraform.tfvars` gives a team's IAM role
-   edit rights only in its namespaces.
-10. **Test with `smoke-test.sh` and your own checks; tear down** with `teardown.sh` (it deletes every project
-    namespace first, so its volumes and load balancers do not stay behind).
-
-A caller workflow for an app's image:
-
-```yaml
-# .github/workflows/app-backend.yml
-name: app-backend
-on:
-  push:
-    branches: [main]
-    paths: [apps/backend/**]
-permissions: {}
-jobs:
-  image:
-    permissions:
-      contents: read
-      id-token: write
-    uses: ./.github/workflows/ecr-push.yml
-    with:
-      app: backend # the folder under apps/ (and the ECR repository <project>/backend)
-    secrets: inherit
-```
-
-By hand, from `main`: `gh workflow run ecr-push.yml -f app=backend`.
-
-### Where to add things
-
-The template contains only working code, no empty placeholder modules. This is where the new parts of a project usually go:
-
-| What you need                                                                          | Where                                                                                    | Notes                                                                                                                                                         |
-| -------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Application source code and Dockerfile                                                 | `apps/<app>/`                                                                            | one ECR repository per image: add it to `ecr_repositories`                                                                                                    |
-| Kubernetes manifests (Deployment, Service, HTTPRoute)                                  | `k8s/apps/<app>/`                                                                        | one folder per app, the folder name is the namespace; Argo CD deploys it (`enable_gitops`), see [k8s/apps/README.md](k8s/apps/README.md)                      |
-| Project resources: database (RDS, DynamoDB), S3 buckets, queues, their security groups | a new root, e.g. `terraform/app/` (own state key)                                        | the choice depends on the project; a separate root keeps the platform untouched and lets you destroy the app part alone                                       |
-| AWS permissions for your pods                                                          | in that new root, calling `terraform/modules/pod-identity-role`                          | one role per ServiceAccount, with only the permissions that app needs                                                                                         |
-| Cluster access for a person or team                                                    | `terraform/infra/access.tf`                                                              | access entries: cluster admin or namespace scoped                                                                                                             |
-| Another in-cluster add-on (ExternalDNS, cert-manager, ...)                             | `terraform/platform/modules/<add-on>/`                                                   | same pattern as the LB controller: IAM via `pod-identity-role` + Helm                                                                                         |
-| Another group of nodes (GPU, ARM, Windows)                                             | usually a new Karpenter NodePool; a managed node group in `terraform/infra/modules/eks/` | a NodePool uses the existing Karpenter node role; a managed node group gets its own from `terraform/modules/node-role` (base policies + extra ones if needed) |
-| A module used by only one root                                                         | that root's `modules/` folder                                                            | move it to `terraform/modules/` only when a second root needs it                                                                                              |
-
-### Tips
-
-- **Do not change the platform for one app.** Project needs go into the project's own root, namespace and manifests;
-  a platform change (a new add-on, a new NodePool) is a decision for every app on it.
-- **Image tags in manifests must exist:** the SHA of the commit where `apps/<app>/` last changed, not the SHA of a
-  manifest-only commit (`ImagePullBackOff`).
-- **Resource requests on every container:** Karpenter sizes the nodes from them; without them pods are packed badly.
-- **Secrets of the app** (database password, API keys) never in git or in plain manifests: AWS Secrets Manager or
-  SSM Parameter Store, read with the app's Pod Identity role, or the External Secrets Operator as a platform add-on.
-- **HTTPS and DNS** are not in the template (the Gateway listens on HTTP 80): add cert-manager (Let's Encrypt) or an
-  ACM certificate on the NLB, and ExternalDNS for the records, as platform add-ons.
-- **Least privilege for the app roles:** start from the exact actions, resources and conditions; widen only
-  when an `AccessDenied` shows what is missing.
-- **Keep the CI rules:** new workflows also get `permissions: {}` at the top, pinned actions, `persist-credentials:
-false`; run `actionlint` and `zizmor` before pushing.
-- **Costs:** a project that runs longer than a test hour: `single_nat_gateway = true` and `az_count = 2` for
-  non-production, Karpenter `limits` as a cost ceiling, `ecr_force_delete = false` for real images.
-
-### Keeping up with the template
-
-A repo created from a template does not follow it automatically. To bring later template changes in:
-
-```bash
-git remote add template https://github.com/SziNo/eks-platform-template.git
-git fetch template
-git switch -c chore/template-update
-git merge template/main --allow-unrelated-histories     # first time only needs the flag; resolve conflicts
-gh pr create --base main --title "chore: template update" --body "Changes from eks-platform-template."
-```
-
-Or pick single changes: `git cherry-pick <commit>`. Read [docs/notes.md](docs/notes.md) for why each piece is the
-way it is before changing it.
 
 ## Roadmap
 
-- [x] **Phase 0:** repository and Terraform remote state
-- [x] **Phase 1:** network (VPC, subnets across AZs, NAT)
-- [x] **Phase 2:** EKS cluster, managed node group, access entries
-- [x] **Phase 3:** EKS add-ons and Pod Identity
-- [x] **Phase 4:** ECR and GitHub OIDC
-- [x] **Phase 5:** platform: AWS Load Balancer Controller, Karpenter, Gateway API, default gp3 StorageClass
-- [x] **Phase 6:** Terraform CI/CD (plan on pull requests, apply with approval)
-- [x] **Lifecycle:** scripts (apply-all, smoke-test, teardown) and the first live run
-- [x] **metrics-server:** always on (the HPA and `kubectl top`); tested live
-- [x] **Phase 7:** cost guardian: budget, anomaly detection, a leftover check, an AI cost summary (optional, toggles); tested live
-- [x] **Phase 8:** observability: Prometheus, Grafana, Loki (optional, a toggle); tested live
-- [x] **Phase 9:** GitOps with Argo CD for the project's applications (optional, a toggle); tested live
-- [x] **Docs:** learning notes, the permissions study guide (Hungarian), a guide per technology, check questions
-- [x] **Live test 2:** metrics-server, observability and GitOps together, the open items of live test 1
-- [x] **Cost estimate:** `cost-estimate.sh`, the hourly cost by toggle (NAT count, Karpenter, observability, GitOps), from the bill of live test 2
+- [x] **A. Foundations:** the application, the local stack, the repository settings, the app's CI
+- [ ] **B. Image:** the backend image to ECR from CI (keyless)
+- [ ] **C. AWS parts** (`terraform/app`): RDS, the S3 bucket, CloudFront, the deploy roles
+- [ ] **D. Secrets:** External Secrets Operator with a read-only Pod Identity role
+- [ ] **E. Manifests** (Kustomize): migration Job, Deployment, Service, HTTPRoute, PodDisruptionBudget, HPA
+- [ ] **F. Deployment** from GitHub Actions: migrate, roll out, upload the frontend
+- [ ] **G. Observability** for the app: its logs in Grafana
+- [ ] **H. Live test** and teardown, with the bill
 
-**Live test 1 (2026-12-14):** the whole lifecycle ran in AWS: build, CI plan and apply with approval, smoke test
-(5/5), teardown. What it found was fixed the same day (pull requests #10-#12): GitHub's immutable OIDC subject,
-the missing default StorageClass, the LB controller's security groups at teardown, tags on the system nodes.
-Not run live yet: the image push (`ecr-push.yml`). Details in [docs/notes.md](docs/notes.md), "Live test 1".
+## The platform underneath
 
-**Live test 2 (2026-12-17):** everything on (3 NAT gateways, Karpenter, observability, GitOps, the cost guardian):
-build, smoke test (12/12), Grafana and Argo CD, GitOps apps from a branch, the CI plan against the live environment,
-teardown (9m42s, nothing left). It found five problems that no plan, lint or `helm template` can show, all fixed and
-checked live the same day (pull request #32): Karpenter's missing spot service-linked role, a node agent with no room
-on a small node, local Helm charts whose changes Terraform did not see, the AppProject blocking Argo CD's own
-namespaces, and Argo CD 3's renamed deletion finalizer (applications stuck in "Deleting"). Details in
-[docs/notes.md](docs/notes.md), "Live test 2".
+The cluster and everything below it come from
+[eks-platform-template](https://github.com/SziNo/eks-platform-template): its README explains how to build and destroy
+it step by step, and its learning path ([docs/README.md](docs/README.md)) explains how it works. The scripts are the
+same: `./scripts/cost-estimate.sh`, `./scripts/apply-all.sh`, `./scripts/smoke-test.sh`, `./scripts/teardown.sh`.
 
-## Security notes
+## How it was built
 
-This repository is public by design. No secrets, state files or real variable values are committed:
-Terraform state lives in S3, real values come from git-ignored `*.tfvars` files, and CI uses short-lived
-credentials through OIDC. The CI roles trust only this repository, and each one only in its own situation
-(pull request: read-only plan; `production` environment: apply; `main`: image push).
+Step by step, together with Claude (Anthropic's AI assistant) in a chat, deliberately **not** with Claude Code: no
+agent wrote the repository for me. Every piece was planned and discussed first; then I put it in place, ran it and
+checked it, one part at a time. The goal is to understand every line, not only to have it.
 
-## Learning notes
+## Run it locally
 
-Start with [docs/README.md](docs/README.md): the learning path. What to read, in which order and how, from the
-foundations through every component to the live-test case studies, with check questions for every topic. The
-design decisions are in [docs/notes.md](docs/notes.md), the theory of permissions in
-[docs/eks-jogosultsagok.md](docs/eks-jogosultsagok.md) (Hungarian), the code explained in [docs/guides/](docs/guides/README.md).
+### 1. Everything in containers (like AWS)
+
+Needs Docker and Node (for the frontend build).
+
+```bash
+cp .env.example .env               # fill in POSTGRES_PASSWORD and DJANGO_SECRET_KEY
+npm --prefix apps/frontend ci
+npm --prefix apps/frontend run build    # the gateway serves apps/frontend/dist
+docker compose up --build          # http://localhost:8000
+```
+
+- `postgres` (pinned `postgres:18.7-trixie`) starts first; `migrate` runs the migrations once and
+  exits; `backend` (gunicorn) starts only after `migrate` **completed successfully**; `gateway`
+  starts when the backend's `/readyz` answers.
+- Only the gateway is reachable from your machine (`localhost:8000`); postgres and the backend are
+  only inside the compose network.
+- A staff user for the admin (http://localhost:8000/api/admin/):
+  `docker compose exec backend python manage.py createsuperuser`
+- The health checks are not routed through the gateway (like through CloudFront). Call them in the
+  container: `docker compose exec backend python -c "import urllib.request as u; print(u.urlopen('http://localhost:8080/readyz').read())"`
+- After the start (and after the checks above), the backend log must contain no `error` (or
+  `critical`) line. The command prints the offending lines and exits non-zero if there is one:
+  `! docker compose logs --no-color --no-log-prefix backend | grep -E '"level": "(error|critical)"'`
+- After a frontend change: `npm --prefix apps/frontend run build`, then reload the page (the gateway
+  serves the folder directly).
+- Stop: `docker compose down` (data stays) or `docker compose down -v` (deletes the database volume).
+
+### 2. Development mode (app without containers)
+
+```bash
+# PostgreSQL only
+docker run -d --name helpdesk-db -p 5432:5432 \
+  -e POSTGRES_DB=helpdesk -e POSTGRES_USER=helpdesk -e POSTGRES_PASSWORD=helpdesk \
+  postgres:18.7-trixie
+
+# Backend: http://localhost:8080
+cd apps/backend
+cp .env.example .env               # DJANGO_SECRET_KEY, DB_PASSWORD=helpdesk
+uv sync
+uv run --env-file .env manage.py migrate
+uv run --env-file .env manage.py runserver 8080
+
+# Frontend: http://localhost:3000 (Vite forwards /api to :8080)
+cd apps/frontend
+npm ci
+npm run dev
+```
+
+## Environment variables
+
+| Where          | Variables                                                                                                                                                                                                                                                                                                                        |
+| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| backend        | required: `DJANGO_SECRET_KEY`, `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DJANGO_ALLOWED_HOSTS`; optional: `DJANGO_CSRF_TRUSTED_ORIGINS`, `DJANGO_DEBUG`, `PORT`, `TRUSTED_PROXY_CIDRS`, `WEB_CONCURRENCY`, `GUNICORN_THREADS`. Details: [apps/backend/README.md](apps/backend/README.md#environment-variables) |
+| backend tests  | `TEST_DATABASE_URL` (a local test database only, see the backend README)                                                                                                                                                                                                                                                         |
+| frontend       | none at runtime or build time; `VITE_DEV_API_TARGET` only for the dev server                                                                                                                                                                                                                                                     |
+| docker compose | `POSTGRES_PASSWORD`, `DJANGO_SECRET_KEY` in the root `.env` (from `.env.example`)                                                                                                                                                                                                                                                |
+
+No secret is in any committed file. Every `.env` is git-ignored (root and both apps); only the
+`.env.example` files with empty values are committed.
+
+## Endpoints
+
+| Method           | Path                                           | Auth    |
+| ---------------- | ---------------------------------------------- | ------- |
+| POST             | `/api/users` (register), `/api/users/login`    | -       |
+| GET              | `/api/users/me`                                | Bearer  |
+| GET, POST        | `/api/tickets`                                 | Bearer  |
+| GET, PUT, DELETE | `/api/tickets/<id>`                            | Bearer  |
+| GET, POST        | `/api/tickets/<id>/notes`                      | Bearer  |
+|                  | `/api/admin/` (Django admin, staff)            | session |
+| GET              | `/healthz`, `/readyz` (probes, not under /api) | -       |
+
+Bodies, answers, status codes and error messages: [apps/backend/README.md](apps/backend/README.md#endpoints).
+
+## Tests
+
+| Part     | Tools                                                 | Tests | Command                                                                                       |
+| -------- | ----------------------------------------------------- | ----- | --------------------------------------------------------------------------------------------- |
+| backend  | pytest, pytest-django, DRF APIClient, real PostgreSQL | 127   | `TEST_DATABASE_URL=postgresql://helpdesk:helpdesk@localhost:5433/helpdesk_test uv run pytest` |
+| frontend | Vitest, jsdom, React Testing Library                  | 32    | `npm test`                                                                                    |
+
+Both run once and return a non-zero exit code on failure, so CI can use them as they are. Both are
+independent of test order and time zone. Lint: `uv run ruff check . && uv run ruff format --check .`
+(backend), `npm run typecheck && npm run lint` (frontend). The backend tests refuse to run unless
+`TEST_DATABASE_URL` is clearly a local test database (see the backend README).
+
+## Versions
+
+| What                            | Version                                     |
+| ------------------------------- | ------------------------------------------- |
+| Python                          | 3.14.11 (`python:3.14.11-slim-trixie`)      |
+| Django / DRF / simplejwt        | 5.2.20 LTS / 3.18.3 / 5.5.1                 |
+| psycopg / gunicorn / whitenoise | 3.3.10 / 27.0.1 / 6.12.0                    |
+| pytest / pytest-django / ruff   | 9.2.0 / 4.14.0 / 0.17.7                     |
+| uv                              | 0.13.15                                     |
+| Node.js                         | 26.15.0 LTS                                 |
+| TypeScript / Vite / React       | 6.0.3 / 8.4.2 / 19.3.1                      |
+| PostgreSQL                      | `postgres:18.7-trixie`                      |
+| Gateway (compose only)          | `nginxinc/nginx-unprivileged:1.30.6-alpine` |
+
+The full lists are in the two app READMEs. Every version is pinned exactly: `uv.lock`,
+`package-lock.json` and exact image tags.
+
+**PostgreSQL and RDS:** the default PostgreSQL version of Amazon RDS was 18.3 when this was written
+(`aws rds describe-db-engine-versions --default-only --engine postgres`), and RDS offers 18.1-18.7.
+Locally the newest 18.x that RDS also offers is used (18.7); the RDS instance should use
+`engine_version = "18.7"`. **The major version of the compose / test image must always match the
+RDS engine.**
+
+## What changed compared to the MERN version
+
+### Stack
+
+| Part     | MERN (`helpdesk-eks-ready`)                               | Now                                                                       |
+| -------- | --------------------------------------------------------- | ------------------------------------------------------------------------- |
+| Backend  | Node 24, Express 5, Mongoose 9, bcrypt, JWT               | Python 3.14, Django 5.2 LTS, DRF, simplejwt, gunicorn                     |
+| Database | MongoDB (Atlas planned)                                   | PostgreSQL 18 (Amazon RDS)                                                |
+| Frontend | React 19, Vite, **JavaScript**, nginx container           | React 19, Vite, **TypeScript (strict)**, static build for S3 + CloudFront |
+| Routing  | Kubernetes Gateway: `/api` → backend, `/` → frontend pods | CloudFront: `/api/*` → backend (NLB → Envoy), everything else → S3        |
+| Admin    | none                                                      | Django admin at `/api/admin/`                                             |
+
+Why Django + DRF: its built-in user model, password hashing, ORM, migrations and admin cover most
+of what this app needs, with less code to own. Why S3 + CloudFront for the frontend: static files
+need no pods; it is cheaper, scales by itself, and CloudFront gives HTTPS and one domain for the app
+and the API.
+
+### Data model: MongoDB → PostgreSQL
+
+| MongoDB (Mongoose)                             | PostgreSQL (Django)                                                                                                                                                                   |
+| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `users` (name, email, password, isAdmin)       | `accounts_user`: custom user model from the first migration, login with e-mail, `is_staff` / `is_superuser` instead of `isAdmin`, Django's password hashing instead of bcrypt by hand |
+| `tickets` (user ref, product enum, ...)        | `tickets_ticket`: real foreign key (ON DELETE CASCADE), CHECK constraints for product and status, index `(user_id, created_at)`                                                       |
+| `notes` (user, ticket, text, isStaff, staffId) | `tickets_note`: foreign keys (ticket CASCADE, user RESTRICT), index `(ticket_id, created_at)`; `staffId` removed (never used)                                                         |
+| ObjectId `_id`                                 | UUIDv7 `id`                                                                                                                                                                           |
+| no rules between documents                     | the database enforces the relations and the allowed values                                                                                                                            |
+
+### API
+
+- **`_id` → `id`** in every response (decision 2). The other field names stay (`createdAt`,
+  `updatedAt`, `isStaff`); `__v` is gone.
+- **Another user's ticket or its notes: 401 → 404** (decision 4; this was the open point of the
+  MERN version). The answer does not reveal that the ticket exists.
+- **One error format:** every error is `{"message": "..."}`. The old `stack` field is gone; an
+  unexpected error answers `Internal server error` (the details go to the log; with
+  `DJANGO_DEBUG=true` the real message).
+- **Adding a note answers 201** (was 200), like creating a ticket.
+- **Passwords** must pass Django's password validators (length, common, numeric, similarity); the
+  message appears in a toast.
+- **E-mail addresses are lower-cased** on register and login: `Elek@Example.com` and
+  `elek@example.com` are the same account.
+- **Invalid e-mail format** on register: 400 (`Enter a valid email address.`).
+- **Inactive users** (`is_active = False`) cannot log in, and their tokens stop working (401).
+- **Trailing slash:** `/api/x` and `/api/x/` both work, without redirect.
+- **Auth stays a JWT** in `Authorization: Bearer <token>`, 30 days, no refresh (decision 3).
+
+### Kept from the MERN version
+
+The behaviour of the "Old bugs fixed" list is kept, each with a regression test:
+
+1. An unexpected error answers **500**, never 200 (backend `test_regression.py`).
+2. Deleting a ticket really deletes it.
+3. Notes of a missing ticket: **404**, not a crash.
+4. The token of a deleted user: **401**.
+5. `PUT /api/tickets/<id>` changes only `product`, `description`, `status`, with validation; the
+   owner cannot be changed.
+6. Closing a ticket right after a reload of its page works (toast + redirect), and adding a note
+   to a note list that failed to load works; `toastError` always shows text (frontend slice tests
+   and `Ticket.test.tsx`).
+
+Also kept: the frontend's 404 page for unknown routes, the health endpoints, the startup check of
+the required variables, JSON logs with a request line, the real client IP only from trusted proxies,
+graceful shutdown, a non-root numeric user in the image.
+
+### Small frontend fixes found while porting
+
+- The login page shows the spinner while logging in (the old `login.pending` set `isLoading` to
+  `false`, unlike register).
+- The ticket list shows an error toast if loading fails (it failed silently before).
+- The "Customer Email" label of the new ticket form pointed to the name field (`htmlFor`).
+
+### Decisions
+
+1. **Django + DRF**, not FastAPI: built-in user model, password hashing, ORM, migrations, admin.
+2. **`id` instead of `_id`** in every response; the TypeScript frontend uses `id`.
+3. **Auth stays a JWT** in the `Authorization` header, stored in `localStorage`, one access token
+   for 30 days, no refresh flow. Register and login answer `{ id, name, email, token }`.
+4. **Another user's ticket answers 404**, not 401: it does not reveal that the ticket exists.
+5. **Django admin for staff** at `/api/admin/`, static files at `/api/static/` (WhiteNoise), so the
+   CloudFront rule `/api/*` reaches both.
+6. **The folder structure of the template** (`apps/backend/`, `apps/frontend/`).
+7. **Only the application now**: no Terraform, Kubernetes manifests or workflows yet.
+8. **Staff users are deactivated, not deleted** (`is_active = False`). `tickets_note.user_id` is
+   `ON DELETE RESTRICT`, so a staff user with notes on other people's tickets cannot be deleted;
+   deactivation blocks the login and the tokens but keeps their notes. Deleting a customer still
+   works: their tickets and notes go with them.
+9. **`SECURE_PROXY_SSL_HEADER` is not set**: Envoy listens on HTTP and sets
+   `X-Forwarded-Proto: http`, and other headers could be faked through the public NLB.
+   `DJANGO_CSRF_TRUSTED_ORIGINS` covers the admin form; CloudFront does the HTTPS redirect and HSTS.
+10. **Migrations never run at container start**: a separate command (compose: the `migrate`
+    service; Kubernetes: a Job).
+11. **uv** for the Python dependencies: one tool for the Python version, the virtual environment and
+    a lock file with hashes; fast, cached Docker builds.
+12. **TypeScript 6.0.3**, not 7: typescript-eslint does not support 7 yet.
+
+## Open points
+
+- **httpOnly cookie instead of `localStorage`.** The token in `localStorage` can be read by any
+  script on the page (XSS). An httpOnly, `Secure`, `SameSite` cookie set by the backend would hide
+  it from JavaScript; it needs CSRF protection for the API and a change in the frontend's auth
+  service.
+- **Refresh tokens.** One access token for 30 days means a stolen token works for 30 days and
+  cannot be revoked. Short access tokens (minutes) with a refresh token (simplejwt supports it,
+  with a blacklist for logout) would fix this.
+- **Expired token in the frontend.** After 30 days every call answers `Not authorized` in a toast,
+  but the user is not logged out. The frontend could log out on any 401 (an axios interceptor).
+- **The real client IP in AWS.** CloudFront's edge addresses are public, so with the default
+  `TRUSTED_PROXY_CIDRS` (private ranges) the request log shows the CloudFront edge IP, not the
+  visitor. Options: add CloudFront's origin-facing ranges (the managed prefix list
+  `com.amazonaws.global.cloudfront.origin-facing`) to `TRUSTED_PROXY_CIDRS`, or read the
+  `CloudFront-Viewer-Address` header, but only after making sure the origin can be reached only
+  through CloudFront (otherwise it can be faked).
+- **Origin only through CloudFront.** The NLB is public: requests can skip CloudFront. A secret
+  header added by CloudFront and checked at the gateway, or a security group with the CloudFront
+  prefix list, would close this.
+- **Staff in the app.** Staff answer in the Django admin; there is no staff view in the React app.

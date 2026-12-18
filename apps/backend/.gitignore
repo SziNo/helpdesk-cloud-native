@@ -1,0 +1,16 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# collectstatic output (built into the image)
+staticfiles/
+
+# Environment variables / secrets - NEVER commit them
+.env
+.env.*
+!.env.example
