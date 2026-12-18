@@ -1,0 +1,31 @@
+# The backend's image: after every merge that changes apps/backend/, build it and push it to ECR as
+# helpdesk/backend:<git sha>, with the template's reusable workflow (ecr-push.yml).
+# Only from main: the gha-ecr-push role trusts only sub = repo:<owner>/<repo>:ref:refs/heads/main.
+# Skipped (not failed) while vars.CI_AWS_ENABLED is not 'true', i.e. while nothing runs in AWS.
+# The frontend has no image: it is built and uploaded to S3 by the deploy workflow (phase F).
+name: app-backend-image
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - apps/backend/**
+      - .github/workflows/app-backend.yml
+      - .github/workflows/ecr-push.yml
+
+permissions: {}
+
+jobs:
+  image:
+    permissions:
+      contents: read
+      id-token: write # passed on to ecr-push.yml: the OIDC token for AWS
+    # zizmor (self-repository, low) suggests GitHub's newer `$/` form; `./` is the form actionlint and the
+    # template's README know, and it means the same: this repository, at the same commit.
+    uses: ./.github/workflows/ecr-push.yml # zizmor: ignore[self-repository]
+    with:
+      app: backend # the folder under apps/ and the ECR repository helpdesk/backend
+    secrets:
+      # Only the one secret it needs (not `secrets: inherit`, which would pass every repository secret).
+      # A repository secret, like the others of the template (terraform-pr.yml explains why).
+      AWS_ROLE_ECR_PUSH_ARN: ${{ secrets.AWS_ROLE_ECR_PUSH_ARN }} # zizmor: ignore[secrets-outside-env]
