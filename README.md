@@ -61,7 +61,7 @@ Built **offline first** (phases B-G: code, checked by CI and local tools, no AWS
 
 - [x] **A. Foundations:** the application, the local stack, the repository settings, the app's CI (127 + 32 tests,
       the image build), Dependabot
-- [ ] **B. Configuration and the image pipeline:** the tfvars of the platform roots (`helpdesk`, 2 zones, 1 NAT,
+- [x] **B. Configuration and the image pipeline:** the tfvars of the platform roots (`helpdesk`, 2 zones, 1 NAT,
       observability on, GitOps off), the cost estimate, the repository variables, the caller workflow that pushes
       the backend image to ECR
 - [ ] **C. The project's AWS parts** (`terraform/app`): RDS, the frontend bucket, CloudFront with its function and
@@ -149,8 +149,12 @@ npm run dev
 Filled in phase by phase. The platform part is the template's, step by step in its
 [README](https://github.com/SziNo/eks-platform-template#step-by-step-on-your-aws-account):
 
+The settings are in a git-ignored `terraform.tfvars` per root (copy the `.example`): `helpdesk`, 2 zones, 1 NAT
+gateway, observability on, GitOps off, one ECR repository (`backend`). Every value and why:
+[project-notes, "Phase B"](docs/project-notes.md#phase-b-the-platforms-settings-and-the-image-pipeline).
+
 ```bash
-./scripts/cost-estimate.sh --app-nodes 1   # what it costs per hour
+./scripts/cost-estimate.sh --app-nodes 1   # what it costs per hour: 0.361 USD/h without RDS (phase B)
 ./scripts/apply-all.sh                     # the platform (and, from phase C, the app root)
 ./scripts/smoke-test.sh                    # the platform works
 ./scripts/teardown.sh                      # everything down
@@ -158,15 +162,21 @@ Filled in phase by phase. The platform part is the template's, step by step in i
 
 ## CI/CD
 
-| Workflow              | When                   | What                                                                                                             |
-| --------------------- | ---------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `app-ci.yml`          | every pull request     | `app-backend`: ruff, pytest on PostgreSQL 18, the image build; `app-frontend`: type check, ESLint, Vitest, build |
-| `terraform-pr.yml`    | every pull request     | the template's: Terraform format and validation, the Helm charts, workflow lint, the plan                        |
-| `terraform-apply.yml` | by hand, with approval | the template's: applies the infra root                                                                           |
-| `ecr-push.yml`        | called (phase B)       | the template's: builds and pushes an image with OIDC                                                             |
+| Workflow              | When                                         | What                                                                                                             |
+| --------------------- | -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `app-ci.yml`          | every pull request                           | `app-backend`: ruff, pytest on PostgreSQL 18, the image build; `app-frontend`: type check, ESLint, Vitest, build |
+| `terraform-pr.yml`    | every pull request                           | the template's: Terraform format and validation, the Helm charts, workflow lint, the plan                        |
+| `terraform-apply.yml` | by hand, with approval                       | the template's: applies the infra root                                                                           |
+| `app-backend.yml`     | merge to `main` that changes `apps/backend/` | calls `ecr-push.yml`: the backend image to ECR as `helpdesk/backend:<git sha>` (skipped until the live phase)    |
+| `ecr-push.yml`        | called, or by hand                           | the template's: builds and pushes an image with OIDC                                                             |
 
 All six checks are required by the ruleset `protect-main` (`scripts/github-setup.sh`). Dependabot watches the
-actions, the Terraform providers, the backend (`uv`), the frontend (`npm`) and the images.
+actions, the Terraform providers, the backend (`uv`), the frontend (`npm`) and the images, and opens pull
+requests every week. Patch releases (bug and security fixes) come automatically; some upgrades are planned by hand
+instead, so `dependabot.yml` ignores them: Django majors (5.2 is the LTS line), TypeScript majors (`typescript-eslint`
+supports `<6.1`), Python minors (Django 5.2 supports up to 3.14), the nginx mainline (1.30 is the stable line), and
+`uv` (pinned in the Dockerfile and in `app-ci.yml`: both are updated together). Why:
+[project-notes, "Dependabot's first round"](docs/project-notes.md).
 
 ## The application
 
@@ -223,7 +233,8 @@ independent of test order and time zone. Lint: `uv run ruff check . && uv run ru
 | Gateway (compose only)          | `nginxinc/nginx-unprivileged:1.30.6-alpine` |
 
 The full lists are in the two app READMEs. Every version is pinned exactly: `uv.lock`,
-`package-lock.json` and exact image tags.
+`package-lock.json` and exact image tags. Upgrades Dependabot does not propose (see CI/CD): Django to the next LTS,
+TypeScript and Python to a new minor, `uv` (in both files).
 
 **PostgreSQL and RDS:** the default PostgreSQL version of Amazon RDS was 18.3 when this was written
 (`aws rds describe-db-engine-versions --default-only --engine postgres`), and RDS offers 18.1-18.7.

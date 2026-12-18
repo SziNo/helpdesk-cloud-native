@@ -119,6 +119,67 @@ merge `app-ci.yml` existed only on the PR's branch: any other pull request start
 Dependabot one, say) would wait forever for `app-backend` and `app-frontend`. The rule: the workflow on `main`
 first, then make its checks required.
 
+### How it works
+
+**The trigger and the rights.** Every pull request to `main`, no `paths:` filter, and no token rights unless a job
+asks for them. A new push cancels the run of the old commit:
+
+```yaml
+on:
+  pull_request:
+    branches: [main]
+permissions: {}
+concurrency:
+  group: app-ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+```
+
+**A real PostgreSQL for the tests.** A `services:` container starts before the steps and lives only as long as the
+job. The runner waits for its health check; the tests reach it on `localhost:5432`:
+
+```yaml
+services:
+  postgres:
+    image: postgres:18.7-trixie # the same image as docker compose, the major version of RDS
+    env:
+      POSTGRES_USER: helpdesk
+      POSTGRES_PASSWORD: helpdesk # not a secret: a throw-away container nobody outside can reach
+    ports:
+      - 5432:5432
+    options: >-
+      --health-cmd "pg_isready -U helpdesk"
+env:
+  # config/db_guard.py accepts only localhost and a database name with "test": a typo cannot hit a real database
+  TEST_DATABASE_URL: postgresql://helpdesk:helpdesk@localhost:5432/helpdesk_test
+```
+
+**The same versions as the app pins.** `setup-uv` gets the Dockerfile's uv version, and uv installs the Python of
+`.python-version` by itself; `setup-node` reads `.nvmrc`. `--frozen` and `npm ci` install exactly the lock files
+and fail if a lock file does not match the manifest:
+
+```yaml
+- uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+  with:
+    version: "0.13.15" # the same as in apps/backend/Dockerfile: Dependabot ignores uv, both are updated by hand
+    enable-cache: false
+- run: uv sync --frozen
+# ...
+- uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+  with:
+    node-version-file: apps/frontend/.nvmrc
+    package-manager-cache: false
+- run: npm ci
+```
+
+**The image in every PR, without a push.** No AWS access is needed to build it; a broken Dockerfile fails here:
+
+```yaml
+- name: docker build (production image, not pushed)
+  run: docker build --platform linux/amd64 --tag helpdesk-backend:ci .
+```
+
+`--platform linux/amd64`: the cluster's nodes are x86 (`BOTTLEROCKET_x86_64`, Karpenter's `c`, `m`, `t` families).
+
 ## The README and the app's history
 
 The root README is now the **project's**: what it is, the architecture, the decisions, the roadmap, how to run it
@@ -146,6 +207,11 @@ Right after `dependabot.yml` reached `main`, Dependabot opened four pull request
   by hand, together. Patch releases (bug and security fixes) still come every week.
 - **The pull requests were closed** with a comment that points here. A closed Dependabot PR is not reopened for the
   same version.
+- **Result (pull request #8):** the `ignore` rules merged with the six checks green. Dependabot reads
+  `dependabot.yml` from `main`, so the rules work from its next weekly run.
+- **Two `gh` messages that looked like errors, but were not:** `not a git repository` when the local Dependabot
+  branches were deleted from outside the repository folder (`git rev-parse` in the repository showed nothing was
+  wrong), and a closed PR still listed as open for a few seconds (`gh pr list` lags; `gh pr view 6` said `CLOSED`).
 
 ## A guide before phase B: Helm, Kustomize and Terraform
 
@@ -179,3 +245,94 @@ resource "helm_release" "platform_gateway" {
   })]
 }
 ```
+
+## Phase B: the platform's settings and the image pipeline
+
+Phase B sets the template's platform up for this project, still without building anything in AWS.
+
+### B1: the tfvars of bootstrap, infra and platform
+
+The `terraform.tfvars` files are **git-ignored** (they hold the account's real values: IAM user, IP, account ID in
+the bucket name). They are copied from the template's tested local files; only the project's values change:
+
+| Root      | Value                        | Here                                                    | Why                                                                                                                   |
+| --------- | ---------------------------- | ------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| all three | `project_name`               | `"helpdesk"`                                            | the prefix of every name and the `Project` tag: the cost reports and `teardown.sh` find the project's resources by it |
+| all three | `owner`                      | `"szino"`                                               | the `Owner` tag: a short handle, never an e-mail address (the repository is public)                                   |
+| infra     | `az_count`                   | `2`                                                     | the minimum of EKS and RDS (a DB subnet group needs two zones); 3 is for production                                   |
+| infra     | `single_nat_gateway`         | `true`                                                  | one NAT instead of one per zone: about 0.05 USD/h less; if its zone fails, the private subnets lose the internet      |
+| infra     | `ecr_repositories`           | `["backend"]`                                           | only the backend is an image; the frontend is static files in S3                                                      |
+| infra     | `github_oidc_subject_prefix` | `repo:SziNo@<owner id>/helpdesk-cloud-native@<repo id>` | the CI roles trust only this repository; the immutable form (ids) survives a rename                                   |
+| infra     | `state_bucket_name`          | `helpdesk-tfstate-<account id>-<region>`                | the bucket that bootstrap creates for this project: its own state, separate from the template's                       |
+| platform  | `cluster_name`               | `"helpdesk-eks"`                                        | the infra output; `apply-all.sh` stops if the two differ                                                              |
+| platform  | `enable_observability`       | `true`                                                  | phase G builds a dashboard from the app's logs                                                                        |
+| platform  | `enable_gitops`              | `false`                                                 | this project deploys with push from GitHub Actions (Decisions); Argo CD is for the next project                       |
+
+- **Copied, not written from the examples:** the template's files were used in two live tests (Kubernetes version,
+  chart versions, my IP, my IAM user). The examples have documentation values (`123456789012`, `203.0.113.10`).
+- **The GitHub OIDC provider:** only one per AWS account. The template's environment is torn down, so this project
+  creates it (`create_github_oidc_provider = true`). If the template ever runs at the same time, one of them sets `false`.
+- **The OIDC subject** comes from GitHub, not from memory:
+  `gh api repos/SziNo/helpdesk-cloud-native --jq '"repo:\(.owner.login)@\(.owner.id)/\(.name)@\(.id)"'`.
+  `apply-all.sh` compares it with GitHub again before it builds anything.
+
+### B2: what it costs
+
+`./scripts/cost-estimate.sh --app-nodes 1` with these tfvars:
+
+```text
+EKS control plane                                     0.100 USD/h
+system nodes: 2 x t3.medium + disks                   0.097 USD/h
+Gateway: NLB + 2 public IPv4 (one per zone)           0.035 USD/h
+NAT gateways: 1 (+ their public IPv4)                 0.053 USD/h
+Karpenter: 1 spot node(s) for observability           0.037 USD/h
+observability volumes: 20 GB gp3                      0.002 USD/h
+your apps: 1 spot node(s) (--app-nodes)               0.037 USD/h
+TOTAL while it runs                                   0.361 USD/h
+```
+
+Not in it yet: RDS, CloudFront, S3, Secrets Manager. Phase C adds an RDS line to the script; CloudFront, S3 and a
+few secrets cost cents for a test session. The template with everything on and 3 NAT gateways: 0.472 USD/h.
+
+### B3: the repository variables
+
+`./scripts/github-setup.sh` again, now that `terraform/infra/terraform.tfvars` exists: it sets the repository
+variables `AWS_REGION` and `PROJECT_NAME` (skipped in phase A) and leaves the rest as it was (the script is
+idempotent). `CI_AWS_ENABLED` stays unset, so every AWS job is skipped until the live phase.
+
+### B4: the backend image workflow
+
+`.github/workflows/app-backend.yml` calls the template's reusable `ecr-push.yml` after every merge that changes
+the backend:
+
+```yaml
+on:
+  push:
+    branches: [main] # the gha-ecr-push role trusts only ...:ref:refs/heads/main
+    paths:
+      - apps/backend/**
+      - .github/workflows/app-backend.yml
+      - .github/workflows/ecr-push.yml
+permissions: {}
+jobs:
+  image:
+    permissions:
+      contents: read
+      id-token: write # a called workflow gets at most the rights of its caller
+    uses: ./.github/workflows/ecr-push.yml
+    with:
+      app: backend # apps/backend/Dockerfile -> ECR helpdesk/backend:<git sha>
+    secrets:
+      AWS_ROLE_ECR_PUSH_ARN: ${{ secrets.AWS_ROLE_ECR_PUSH_ARN }}
+```
+
+| Decision           | Chosen                                                        | Rejected                                                                                                                   |
+| ------------------ | ------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| When               | push to `main`, only when the backend or the workflows change | every push: a docs-only merge would build the same image again                                                             |
+| Secrets            | the one secret by name                                        | `secrets: inherit` (the template README's example): it passes every repository secret, the tfvars too                      |
+| A `paths:` filter? | yes, here                                                     | in `app-ci.yml` it is wrong (a required check that never starts blocks the PR); this workflow is not a required check      |
+| zizmor's `$/` hint | `./` kept, the finding ignored with the reason in a comment   | `$/...`: GitHub's newer self-repository form; `./` is what actionlint and the template's README use, and it means the same |
+
+- **Off until the live phase:** `ecr-push.yml` runs only if `vars.CI_AWS_ENABLED == 'true'`. Until then the job is
+  skipped (grey, not red).
+- **Checked before the push:** `actionlint` clean; `zizmor` 1.33.1: no findings (one ignored on purpose, above).
