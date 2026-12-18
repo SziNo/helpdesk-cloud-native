@@ -1,19 +1,23 @@
 # Helpdesk, cloud native
 
-A helpdesk / support ticket app (customers open tickets for their Apple products, staff answer in the Django admin),
-running on **Amazon EKS**: built from [eks-platform-template](https://github.com/SziNo/eks-platform-template), the
-platform that gives the cluster, the networking, the permissions, observability and the CI/CD patterns. This
-repository adds the application and everything it needs around it: a managed database, a CDN for the frontend, the
-secrets, the deployment pipeline.
+A helpdesk / support ticket app (customers open tickets for their Apple products and follow them; staff answer in
+the Django admin), running on **Amazon EKS** the way a real service runs: a managed database, a CDN in front, secrets
+that never touch git, keyless CI/CD, logs and metrics. The cluster underneath comes from
+[eks-platform-template](https://github.com/SziNo/eks-platform-template); this repository adds the application and
+everything around it.
 
-> **Status:** phase A of the roadmap below: the application is in, the AWS parts follow phase by phase.
+> **Status:** phase A is done (the application and its CI). The AWS parts are built next, phase by phase, then run
+> live together. See the [roadmap](#roadmap).
 
-| Part     | Stack                                                                                                      |
-| -------- | ---------------------------------------------------------------------------------------------------------- |
-| Backend  | Python 3.14, Django 5.2 LTS, Django REST Framework, simplejwt, gunicorn ([README](apps/backend/README.md)) |
-| Frontend | React 19, TypeScript (strict), Vite, Redux Toolkit ([README](apps/frontend/README.md))                     |
-| Database | PostgreSQL 18: Amazon RDS in AWS, a `postgres` container locally                                           |
-| Platform | EKS, Karpenter (spot), Envoy Gateway, Prometheus, Grafana, Loki: from the template                         |
+| Part          | Stack                                                                                                      |
+| ------------- | ---------------------------------------------------------------------------------------------------------- |
+| Backend       | Python 3.14, Django 5.2 LTS, Django REST Framework, simplejwt, gunicorn ([README](apps/backend/README.md)) |
+| Frontend      | React 19, TypeScript (strict), Vite, Redux Toolkit ([README](apps/frontend/README.md))                     |
+| Database      | Amazon RDS for PostgreSQL 18 (a `postgres` container locally)                                              |
+| Delivery      | CloudFront (one HTTPS domain), S3 for the frontend, Envoy Gateway for the API                              |
+| Secrets       | AWS Secrets Manager, synced into the cluster by the External Secrets Operator                              |
+| CI/CD         | GitHub Actions with OIDC (no AWS keys): tests, image to ECR, migrations, rollout, frontend upload          |
+| Observability | Prometheus, Grafana, Loki, Alloy (from the platform): the app's JSON logs                                  |
 
 ## Architecture
 
@@ -39,7 +43,7 @@ The frontend calls relative `/api/...` paths: one domain, no CORS, no API URL in
 
 ## Decisions
 
-The reasons, with the alternatives, are in [docs/project-notes.md](docs/project-notes.md). In short:
+Every step with its reasons and the rejected alternatives: [docs/project-notes.md](docs/project-notes.md).
 
 | Question                | Chosen                                                    | Instead of                                        |
 | ----------------------- | --------------------------------------------------------- | ------------------------------------------------- |
@@ -48,6 +52,30 @@ The reasons, with the alternatives, are in [docs/project-notes.md](docs/project-
 | Secrets in the cluster  | External Secrets Operator, from AWS Secrets Manager       | a Kubernetes Secret written by Terraform          |
 | Only through CloudFront | a secret header from CloudFront, matched by the HTTPRoute | a CloudFront VPC origin with an internal NLB      |
 | Manifests               | Kustomize (built into `kubectl`)                          | a Helm chart                                      |
+| Frontend                | S3 + CloudFront                                           | an nginx pod in the cluster                       |
+
+## Roadmap
+
+Built **offline first** (phases B-G: code, checked by CI and local tools, no AWS cost), then run **live** in one go
+(phase H), like the template was. Details and results of every step: [docs/project-notes.md](docs/project-notes.md).
+
+- [x] **A. Foundations:** the application, the local stack, the repository settings, the app's CI (127 + 32 tests,
+      the image build), Dependabot
+- [ ] **B. Configuration and the image pipeline:** the tfvars of the platform roots (`helpdesk`, 2 zones, 1 NAT,
+      observability on, GitOps off), the cost estimate, the repository variables, the caller workflow that pushes
+      the backend image to ECR
+- [ ] **C. The project's AWS parts** (`terraform/app`): RDS, the frontend bucket, CloudFront with its function and
+      the secret origin header, the secrets (never in the Terraform state), the deploy roles; the lifecycle scripts
+      and the CI learn the new root
+- [ ] **D. Secrets in the cluster:** the External Secrets Operator with a Pod Identity role that may read only this
+      project's secrets
+- [ ] **E. Manifests** (Kustomize): namespace, ConfigMap, ExternalSecret, migration Job, Deployment, Service,
+      HTTPRoute, PodDisruptionBudget, HPA; checked in CI without a cluster
+- [ ] **F. Deployment** from GitHub Actions: migrate, roll out, upload the frontend, invalidate the cache
+- [ ] **G. Observability for the app:** a Grafana dashboard from its logs (requests, errors, latency)
+- [ ] **H. Live test:** build, push, deploy, use it in the browser, try to bypass CloudFront, read the logs, tear
+      down, read the bill
+- [ ] **I. Wrap-up:** the findings into the notes, this README final, the project listed in the template
 
 ## Repository structure
 
@@ -57,36 +85,14 @@ apps/
 └── frontend/          React app, built to static files (for S3)
 docker-compose.yml     the whole app locally: postgres + migrate + backend + gateway
 gateway/nginx.conf     the local stand-in for CloudFront (compose only)
-terraform/             bootstrap, infra, platform, account: from the template (app: the project's AWS parts, phase C)
-k8s/                   the Kubernetes manifests (phase E)
-scripts/               the template's lifecycle scripts (build, check, destroy, cost)
-.github/workflows/     the template's CI + the app's CI and deployment
-docs/                  project-notes.md (this project's decisions) + the template's learning material
+terraform/             bootstrap, infra, platform, account: from the template; app: the project's AWS parts (C)
+k8s/apps/helpdesk/     the Kubernetes manifests (E)
+scripts/               build, check, destroy, cost: from the template, extended for the app root (C)
+.github/workflows/     app-ci (the app's checks), terraform-pr / terraform-apply / ecr-push (the template's),
+                       the deployment (F)
+docs/                  project-notes.md (this project, step by step), app-history.md (MERN → Django),
+                       and the template's learning material (README.md: the learning path)
 ```
-
-## Roadmap
-
-- [x] **A. Foundations:** the application, the local stack, the repository settings, the app's CI
-- [ ] **B. Image:** the backend image to ECR from CI (keyless)
-- [ ] **C. AWS parts** (`terraform/app`): RDS, the S3 bucket, CloudFront, the deploy roles
-- [ ] **D. Secrets:** External Secrets Operator with a read-only Pod Identity role
-- [ ] **E. Manifests** (Kustomize): migration Job, Deployment, Service, HTTPRoute, PodDisruptionBudget, HPA
-- [ ] **F. Deployment** from GitHub Actions: migrate, roll out, upload the frontend
-- [ ] **G. Observability** for the app: its logs in Grafana
-- [ ] **H. Live test** and teardown, with the bill
-
-## The platform underneath
-
-The cluster and everything below it come from
-[eks-platform-template](https://github.com/SziNo/eks-platform-template): its README explains how to build and destroy
-it step by step, and its learning path ([docs/README.md](docs/README.md)) explains how it works. The scripts are the
-same: `./scripts/cost-estimate.sh`, `./scripts/apply-all.sh`, `./scripts/smoke-test.sh`, `./scripts/teardown.sh`.
-
-## How it was built
-
-Step by step, together with Claude (Anthropic's AI assistant) in a chat, deliberately **not** with Claude Code: no
-agent wrote the repository for me. Every piece was planned and discussed first; then I put it in place, ran it and
-checked it, one part at a time. The goal is to understand every line, not only to have it.
 
 ## Run it locally
 
@@ -138,7 +144,33 @@ npm ci
 npm run dev
 ```
 
-## Environment variables
+## Run it on AWS
+
+Filled in phase by phase. The platform part is the template's, step by step in its
+[README](https://github.com/SziNo/eks-platform-template#step-by-step-on-your-aws-account):
+
+```bash
+./scripts/cost-estimate.sh --app-nodes 1   # what it costs per hour
+./scripts/apply-all.sh                     # the platform (and, from phase C, the app root)
+./scripts/smoke-test.sh                    # the platform works
+./scripts/teardown.sh                      # everything down
+```
+
+## CI/CD
+
+| Workflow              | When                   | What                                                                                                             |
+| --------------------- | ---------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `app-ci.yml`          | every pull request     | `app-backend`: ruff, pytest on PostgreSQL 18, the image build; `app-frontend`: type check, ESLint, Vitest, build |
+| `terraform-pr.yml`    | every pull request     | the template's: Terraform format and validation, the Helm charts, workflow lint, the plan                        |
+| `terraform-apply.yml` | by hand, with approval | the template's: applies the infra root                                                                           |
+| `ecr-push.yml`        | called (phase B)       | the template's: builds and pushes an image with OIDC                                                             |
+
+All six checks are required by the ruleset `protect-main` (`scripts/github-setup.sh`). Dependabot watches the
+actions, the Terraform providers, the backend (`uv`), the frontend (`npm`) and the images.
+
+## The application
+
+### Environment variables
 
 | Where          | Variables                                                                                                                                                                                                                                                                                                                        |
 | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -150,7 +182,7 @@ npm run dev
 No secret is in any committed file. Every `.env` is git-ignored (root and both apps); only the
 `.env.example` files with empty values are committed.
 
-## Endpoints
+### Endpoints
 
 | Method           | Path                                           | Auth    |
 | ---------------- | ---------------------------------------------- | ------- |
@@ -164,7 +196,7 @@ No secret is in any committed file. Every `.env` is git-ignored (root and both a
 
 Bodies, answers, status codes and error messages: [apps/backend/README.md](apps/backend/README.md#endpoints).
 
-## Tests
+### Tests
 
 | Part     | Tools                                                 | Tests | Command                                                                                       |
 | -------- | ----------------------------------------------------- | ----- | --------------------------------------------------------------------------------------------- |
@@ -176,7 +208,7 @@ independent of test order and time zone. Lint: `uv run ruff check . && uv run ru
 (backend), `npm run typecheck && npm run lint` (frontend). The backend tests refuse to run unless
 `TEST_DATABASE_URL` is clearly a local test database (see the backend README).
 
-## Versions
+### Versions
 
 | What                            | Version                                     |
 | ------------------------------- | ------------------------------------------- |
@@ -199,100 +231,7 @@ Locally the newest 18.x that RDS also offers is used (18.7); the RDS instance sh
 `engine_version = "18.7"`. **The major version of the compose / test image must always match the
 RDS engine.**
 
-## What changed compared to the MERN version
-
-### Stack
-
-| Part     | MERN (`helpdesk-eks-ready`)                               | Now                                                                       |
-| -------- | --------------------------------------------------------- | ------------------------------------------------------------------------- |
-| Backend  | Node 24, Express 5, Mongoose 9, bcrypt, JWT               | Python 3.14, Django 5.2 LTS, DRF, simplejwt, gunicorn                     |
-| Database | MongoDB (Atlas planned)                                   | PostgreSQL 18 (Amazon RDS)                                                |
-| Frontend | React 19, Vite, **JavaScript**, nginx container           | React 19, Vite, **TypeScript (strict)**, static build for S3 + CloudFront |
-| Routing  | Kubernetes Gateway: `/api` → backend, `/` → frontend pods | CloudFront: `/api/*` → backend (NLB → Envoy), everything else → S3        |
-| Admin    | none                                                      | Django admin at `/api/admin/`                                             |
-
-Why Django + DRF: its built-in user model, password hashing, ORM, migrations and admin cover most
-of what this app needs, with less code to own. Why S3 + CloudFront for the frontend: static files
-need no pods; it is cheaper, scales by itself, and CloudFront gives HTTPS and one domain for the app
-and the API.
-
-### Data model: MongoDB → PostgreSQL
-
-| MongoDB (Mongoose)                             | PostgreSQL (Django)                                                                                                                                                                   |
-| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `users` (name, email, password, isAdmin)       | `accounts_user`: custom user model from the first migration, login with e-mail, `is_staff` / `is_superuser` instead of `isAdmin`, Django's password hashing instead of bcrypt by hand |
-| `tickets` (user ref, product enum, ...)        | `tickets_ticket`: real foreign key (ON DELETE CASCADE), CHECK constraints for product and status, index `(user_id, created_at)`                                                       |
-| `notes` (user, ticket, text, isStaff, staffId) | `tickets_note`: foreign keys (ticket CASCADE, user RESTRICT), index `(ticket_id, created_at)`; `staffId` removed (never used)                                                         |
-| ObjectId `_id`                                 | UUIDv7 `id`                                                                                                                                                                           |
-| no rules between documents                     | the database enforces the relations and the allowed values                                                                                                                            |
-
-### API
-
-- **`_id` → `id`** in every response (decision 2). The other field names stay (`createdAt`,
-  `updatedAt`, `isStaff`); `__v` is gone.
-- **Another user's ticket or its notes: 401 → 404** (decision 4; this was the open point of the
-  MERN version). The answer does not reveal that the ticket exists.
-- **One error format:** every error is `{"message": "..."}`. The old `stack` field is gone; an
-  unexpected error answers `Internal server error` (the details go to the log; with
-  `DJANGO_DEBUG=true` the real message).
-- **Adding a note answers 201** (was 200), like creating a ticket.
-- **Passwords** must pass Django's password validators (length, common, numeric, similarity); the
-  message appears in a toast.
-- **E-mail addresses are lower-cased** on register and login: `Elek@Example.com` and
-  `elek@example.com` are the same account.
-- **Invalid e-mail format** on register: 400 (`Enter a valid email address.`).
-- **Inactive users** (`is_active = False`) cannot log in, and their tokens stop working (401).
-- **Trailing slash:** `/api/x` and `/api/x/` both work, without redirect.
-- **Auth stays a JWT** in `Authorization: Bearer <token>`, 30 days, no refresh (decision 3).
-
-### Kept from the MERN version
-
-The behaviour of the "Old bugs fixed" list is kept, each with a regression test:
-
-1. An unexpected error answers **500**, never 200 (backend `test_regression.py`).
-2. Deleting a ticket really deletes it.
-3. Notes of a missing ticket: **404**, not a crash.
-4. The token of a deleted user: **401**.
-5. `PUT /api/tickets/<id>` changes only `product`, `description`, `status`, with validation; the
-   owner cannot be changed.
-6. Closing a ticket right after a reload of its page works (toast + redirect), and adding a note
-   to a note list that failed to load works; `toastError` always shows text (frontend slice tests
-   and `Ticket.test.tsx`).
-
-Also kept: the frontend's 404 page for unknown routes, the health endpoints, the startup check of
-the required variables, JSON logs with a request line, the real client IP only from trusted proxies,
-graceful shutdown, a non-root numeric user in the image.
-
-### Small frontend fixes found while porting
-
-- The login page shows the spinner while logging in (the old `login.pending` set `isLoading` to
-  `false`, unlike register).
-- The ticket list shows an error toast if loading fails (it failed silently before).
-- The "Customer Email" label of the new ticket form pointed to the name field (`htmlFor`).
-
-### Decisions
-
-1. **Django + DRF**, not FastAPI: built-in user model, password hashing, ORM, migrations, admin.
-2. **`id` instead of `_id`** in every response; the TypeScript frontend uses `id`.
-3. **Auth stays a JWT** in the `Authorization` header, stored in `localStorage`, one access token
-   for 30 days, no refresh flow. Register and login answer `{ id, name, email, token }`.
-4. **Another user's ticket answers 404**, not 401: it does not reveal that the ticket exists.
-5. **Django admin for staff** at `/api/admin/`, static files at `/api/static/` (WhiteNoise), so the
-   CloudFront rule `/api/*` reaches both.
-6. **The folder structure of the template** (`apps/backend/`, `apps/frontend/`).
-7. **Only the application now**: no Terraform, Kubernetes manifests or workflows yet.
-8. **Staff users are deactivated, not deleted** (`is_active = False`). `tickets_note.user_id` is
-   `ON DELETE RESTRICT`, so a staff user with notes on other people's tickets cannot be deleted;
-   deactivation blocks the login and the tokens but keeps their notes. Deleting a customer still
-   works: their tickets and notes go with them.
-9. **`SECURE_PROXY_SSL_HEADER` is not set**: Envoy listens on HTTP and sets
-   `X-Forwarded-Proto: http`, and other headers could be faked through the public NLB.
-   `DJANGO_CSRF_TRUSTED_ORIGINS` covers the admin form; CloudFront does the HTTPS redirect and HSTS.
-10. **Migrations never run at container start**: a separate command (compose: the `migrate`
-    service; Kubernetes: a Job).
-11. **uv** for the Python dependencies: one tool for the Python version, the virtual environment and
-    a lock file with hashes; fast, cached Docker builds.
-12. **TypeScript 6.0.3**, not 7: typescript-eslint does not support 7 yet.
+The application's history (MERN → Django, what changed and why): [docs/app-history.md](docs/app-history.md).
 
 ## Open points
 
@@ -315,3 +254,16 @@ graceful shutdown, a non-root numeric user in the image.
   header added by CloudFront and checked at the gateway, or a security group with the CloudFront
   prefix list, would close this.
 - **Staff in the app.** Staff answer in the Django admin; there is no staff view in the React app.
+
+## The platform underneath
+
+[eks-platform-template](https://github.com/SziNo/eks-platform-template): VPC, EKS with access entries and Pod
+Identity, Karpenter (spot), the AWS Load Balancer Controller, Envoy Gateway, gp3 storage, metrics-server,
+Prometheus, Grafana, Loki, Alloy, keyless CI, a cost guardian, and the scripts of the whole life cycle. Its learning
+path is copied here: [docs/README.md](docs/README.md).
+
+## How it was built
+
+Step by step, together with Claude (Anthropic's AI assistant) in a chat, deliberately **not** with Claude Code: no
+agent wrote the repository for me. Every piece was planned and discussed first; then I put it in place, ran it and
+checked it, one part at a time. The goal is to understand every line, not only to have it.
