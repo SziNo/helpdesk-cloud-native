@@ -146,3 +146,36 @@ Right after `dependabot.yml` reached `main`, Dependabot opened four pull request
   by hand, together. Patch releases (bug and security fixes) still come every week.
 - **The pull requests were closed** with a comment that points here. A closed Dependabot PR is not reopened for the
   same version.
+
+## A guide before phase B: Helm, Kustomize and Terraform
+
+Before the platform is set up for this project (phase B), a new guide went into the template and this repository:
+[`docs/guides/infrastructure/12-helm-kustomize-terraform.md`](guides/infrastructure/12-helm-kustomize-terraform.md).
+
+- **Why now:** phase B installs the platform with Terraform, which installs about ten Helm charts; phase E writes the
+  app's manifests with Kustomize. The guide says what each tool is and where each belongs, before both are used.
+- **What it settles for this project:** the platform's components (LB Controller, Karpenter, Envoy Gateway,
+  observability) are Helm charts installed by Terraform `helm_release`, because their IAM roles and the cluster's
+  values come from the same apply, in the right order, in both directions. The app's own manifests are Kustomize,
+  applied by CI (phase F), because they change with every commit, and the image tag does not belong in the Terraform
+  state.
+- **Kustomize through Terraform?** Possible (community providers such as `kbst/kustomization`), but rare for the
+  same life-cycle reason: an app deploy would need a plan and an apply with admin rights for every image tag.
+- **A fix found while writing it:** the local chart `charts/platform-gateway` was the only local chart without
+  `chartHash` (live test 2, notes "Problem 3"): an edit of its templates would have planned "no changes". It now has it,
+  in `terraform/platform/gateway.tf`:
+
+```hcl
+locals {
+  gateway_chart_dir  = "${path.module}/charts/platform-gateway"
+  gateway_chart_hash = sha1(join("", [for f in fileset(local.gateway_chart_dir, "**") : filesha1("${local.gateway_chart_dir}/${f}")]))
+}
+
+resource "helm_release" "platform_gateway" {
+  chart  = local.gateway_chart_dir
+  values = [yamlencode({
+    chartHash = local.gateway_chart_hash # unused by the templates: only to trigger an upgrade
+    # ...
+  })]
+}
+```
