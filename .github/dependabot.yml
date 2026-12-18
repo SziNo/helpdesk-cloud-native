@@ -55,6 +55,11 @@ updates:
       timezone: Europe/Budapest
     cooldown:
       default-days: 7
+    ignore:
+      # Django stays on the LTS line (5.2, supported until April 2028): a new major is a planned upgrade (the next
+      # LTS), not a weekly bump. Bug and security fixes of 5.2.x still come.
+      - dependency-name: django
+        update-types: ["version-update:semver-major"]
     groups:
       backend-python: # Django, DRF, gunicorn, the dev tools: ONE pull request
         patterns: ["*"]
@@ -71,6 +76,10 @@ updates:
       timezone: Europe/Budapest
     cooldown:
       default-days: 7
+    ignore:
+      # typescript-eslint supports typescript <6.1 (its peer dependency): TypeScript 7 waits for it (frontend README)
+      - dependency-name: typescript
+        update-types: ["version-update:semver-major"]
     groups:
       frontend-npm:
         patterns: ["*"]
@@ -88,6 +97,14 @@ updates:
       timezone: Europe/Budapest
     cooldown:
       default-days: 7
+    ignore:
+      # Python: only patch releases. A new minor (3.14 -> 3.15) also changes requires-python, .python-version and
+      # needs Django's support: a planned upgrade.
+      - dependency-name: python
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      # uv is pinned in TWO places: this Dockerfile and app-ci.yml (setup-uv). Dependabot would bump only one:
+      # update both by hand, together.
+      - dependency-name: "*astral-sh/uv" # with or without the ghcr.io registry in the name
     groups:
       backend-images:
         patterns: ["*"]
@@ -105,6 +122,9 @@ updates:
     ignore:
       - dependency-name: postgres
         update-types: ["version-update:semver-major"] # the major follows RDS, changed by hand together with it
+      # nginx: the stable line (even minor, 1.30); an odd minor (1.31) is the mainline
+      - dependency-name: nginxinc/nginx-unprivileged
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
     groups:
       local-stack:
         patterns: ["*"]
