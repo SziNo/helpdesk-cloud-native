@@ -336,3 +336,66 @@ jobs:
 - **Off until the live phase:** `ecr-push.yml` runs only if `vars.CI_AWS_ENABLED == 'true'`. Until then the job is
   skipped (grey, not red).
 - **Checked before the push:** `actionlint` clean; `zizmor` 1.33.1: no findings (one ignored on purpose, above).
+
+## Phase C1: the app root's skeleton
+
+`terraform/app/` is the project's own Terraform root: everything this application needs in AWS (database, bucket,
+CloudFront, secrets, roles) goes here in phase C. C1 is only the frame: the providers, the state, the inputs, and
+what it reads from the platform.
+
+**How phase C is written:** by hand, file by file and block by block, each block explained first, then `terraform
+fmt` and `terraform validate`. The template was put together the same way. The notes, the README and the small
+script and CI changes still come ready-made.
+
+| File                       | What                                                                                    |
+| -------------------------- | --------------------------------------------------------------------------------------- |
+| `versions.tf`              | Terraform and the AWS provider version, the S3 backend with its own key                 |
+| `providers.tf`             | the AWS provider with the tags of every resource (`Component = "app"`)                  |
+| `variables.tf`             | `project_name`, `owner`, `region`, `cluster_name`, with the same checks as the platform |
+| `cluster.tf`               | the cluster looked up by name: VPC, private subnets, the nodes' security group          |
+| `outputs.tf`               | the three values above: the first check after an apply                                  |
+| `terraform.tfvars.example` | the four values (the real `terraform.tfvars` is git-ignored)                            |
+| `backend*.example`         | copied from `terraform/platform/`: the same bucket, the local mode for plans            |
+
+| Decision                               | Chosen                                                               | Rejected                                                                                                                                        |
+| -------------------------------------- | -------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| A separate root                        | `terraform/app/`, state key `app/terraform.tfstate`                  | the resources in `terraform/platform/`: the template would change, and the app could not be destroyed and rebuilt alone                         |
+| How it learns the VPC and the subnets  | `data "aws_eks_cluster"` by name (like the platform root)            | `terraform_remote_state` of infra: it needs read access to the whole infra state, and ties this root to the other root's output names           |
+| Where the database may be reached from | the cluster security group: every node has it (system and Karpenter) | the VPC's CIDR: every address in the VPC, not only the nodes; security groups for pods: a per-pod group, more setup for one app                 |
+| The CI check                           | `app` in the `validate` loop of `terraform-pr.yml` now               | in C6 with the scripts: until then a broken file in `terraform/app` would pass every check (`fmt -recursive` already covers it, `validate` not) |
+
+### How it works
+
+**The state:** the same bucket as the other roots, its own file. `backend.hcl` (the bucket) is written by
+`apply-all.sh` (phase C6), so the code has no account ID:
+
+```hcl
+backend "s3" {
+  key          = "app/terraform.tfstate"
+  use_lockfile = true
+  encrypt      = true
+}
+```
+
+**What it reads from the platform:** one data source, three values. The cluster's `vpc_config` has the VPC, the
+subnets the cluster was created in (infra creates it in the private ones only) and the security group EKS made:
+
+```hcl
+data "aws_eks_cluster" "this" {
+  name = var.cluster_name
+}
+
+locals {
+  vpc_id                    = data.aws_eks_cluster.this.vpc_config[0].vpc_id
+  private_subnet_ids        = data.aws_eks_cluster.this.vpc_config[0].subnet_ids
+  cluster_security_group_id = data.aws_eks_cluster.this.vpc_config[0].cluster_security_group_id
+}
+```
+
+**Why the cluster security group reaches every pod:** with the VPC CNI a pod's traffic leaves through its node's
+network interface, with the node's security groups. The system nodes get the cluster group from EKS; the Karpenter
+nodes find it by the `karpenter.sh/discovery` tag (template, `modules/karpenter/node.tf`). So "from this group" in
+the database's rule (C2) means "from any pod of the cluster", and nothing outside it.
+
+**Offline:** `terraform init -backend=false` and `terraform validate` need no AWS access. `plan` needs the cluster,
+so it runs in phase H.
