@@ -36,7 +36,8 @@ everything around it.
 
   Secrets:     AWS Secrets Manager → External Secrets Operator (Pod Identity, read-only) → a Kubernetes Secret
   Migrations:  a Kubernetes Job before every rollout, never at pod start
-  Deployment:  GitHub Actions (push), no long-lived keys: OIDC roles, cluster access for ONE namespace
+  Deployment:  GitHub Actions (push) starts a CodeBuild build inside the VPC, which applies the manifests:
+               the EKS API stays closed to the internet; no long-lived keys (OIDC), access to ONE namespace
   Logs:        JSON to stdout → Alloy → Loki → Grafana
 ```
 
@@ -48,7 +49,7 @@ Every step with its reasons and the rejected alternatives: [docs/project-notes.m
 
 | Question                | Chosen                                                 | Instead of                                        |
 | ----------------------- | ------------------------------------------------------ | ------------------------------------------------- |
-| Deployment              | push: GitHub Actions applies the manifests             | GitOps (Argo CD): the next project shows that one |
+| Deployment              | push: GitHub Actions → CodeBuild in the VPC (phase C5) | GitOps (Argo CD): the next project shows that one |
 | Database                | Amazon RDS for PostgreSQL 18                           | PostgreSQL in the cluster (a StatefulSet)         |
 | Secrets in the cluster  | External Secrets Operator, from AWS Secrets Manager    | a Kubernetes Secret written by Terraform          |
 | Only through CloudFront | a CloudFront VPC origin to an internal NLB (phase C3b) | a public NLB + a secret header from CloudFront    |

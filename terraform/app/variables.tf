@@ -72,3 +72,14 @@ variable "app_secret_version" {
     error_message = "app_secret_version must be a whole number, 1 or more."
   }
 }
+
+# ---------- GitHub Actions (the deploy roles) ----------
+variable "github_oidc_subject_prefix" {
+  description = "The start of the `sub` claim of this repository's GitHub tokens: the same as in terraform/infra/."
+  type        = string
+}
+
+variable "github_environment" {
+  description = "The GitHub environment of the deploy jobs: the same as in terraform/infra/ (production)."
+  type        = string
+}
