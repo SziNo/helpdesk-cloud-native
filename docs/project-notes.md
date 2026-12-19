@@ -3,7 +3,8 @@
 Every step of THIS project from the first preparation on, with its decisions and their alternatives, in the order it
 happened: what was done, why, what came out. The platform's decisions are in [notes.md](notes.md) (from the
 template); this file has only what the project adds. The check questions of every step, with their answers:
-[project-questions.md](project-questions.md).
+[project-questions.md](project-questions.md). Every phase ends with **"The code, with its comments"**: the files it added, whole, with
+the comment on every line, so the reasons and the code can be read in one place.
 
 ## Preparation
 
@@ -181,6 +182,128 @@ and fail if a lock file does not match the manifest:
 
 `--platform linux/amd64`: the cluster's nodes are x86 (`BOTTLEROCKET_x86_64`, Karpenter's `c`, `m`, `t` families).
 
+### The code, with its comments
+
+The whole workflow as it is in the repository: every step with its comment.
+
+`.github/workflows/app-ci.yml`
+
+```yaml
+# Checks of the application on every pull request to main. No AWS access, no secrets.
+#   app-backend:  ruff (lint + format), the pytest suite on a real PostgreSQL 18, the production image builds
+#   app-frontend: type check, ESLint, the Vitest suite, the production build
+# Both are REQUIRED checks of the ruleset (scripts/github-setup.sh, REQUIRED_CHECKS).
+name: app-ci
+
+on:
+  pull_request:
+    branches: [main]
+    # No `paths:` filter on purpose: a required check that never starts (e.g. on a docs-only PR) would block the
+    # PR forever. Both jobs take one to two minutes.
+
+# No token rights by default; every job asks only for what it needs
+permissions: {}
+
+# A new push to the same PR cancels the old, now useless run
+concurrency:
+  group: app-ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  # ---------- Backend: the same commands as in apps/backend/README.md, "Tests" ----------
+  app-backend:
+    name: app-backend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    # A throw-away PostgreSQL, the same image as docker compose (the major version of RDS: 18).
+    # The password is not a secret: the container lives only as long as this job, and nothing outside can reach it.
+    services:
+      postgres:
+        image: postgres:18.7-trixie
+        env:
+          POSTGRES_USER: helpdesk
+          POSTGRES_PASSWORD: helpdesk
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U helpdesk"
+          --health-interval 3s
+          --health-timeout 3s
+          --health-retries 20
+    defaults:
+      run:
+        working-directory: apps/backend
+    env:
+      # The test settings accept only this kind of URL: localhost and a name with "test" (config/db_guard.py).
+      # pytest-django creates the database and drops it at the end.
+      TEST_DATABASE_URL: postgresql://helpdesk:helpdesk@localhost:5432/helpdesk_test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # uv: the same version as in the Dockerfile; it installs the Python of .python-version by itself
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.15"
+          enable-cache: false # no shared cache between pull requests: every run starts clean
+
+      - name: Dependencies (exactly the lock file)
+        run: uv sync --frozen
+
+      - name: ruff check
+        run: uv run ruff check .
+
+      - name: ruff format --check
+        run: uv run ruff format --check .
+
+      - name: pytest (real PostgreSQL)
+        run: uv run pytest
+
+      # The image the cluster will run: a broken Dockerfile fails here, not in the deployment
+      - name: docker build (production image, not pushed)
+        run: docker build --platform linux/amd64 --tag helpdesk-backend:ci .
+
+  # ---------- Frontend: the same commands as in apps/frontend/README.md, "Tests" ----------
+  app-frontend:
+    name: app-frontend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: apps/frontend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The Node version of .nvmrc (.npmrc has engine-strict=true: another major would stop npm ci)
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: apps/frontend/.nvmrc
+          package-manager-cache: false # no shared cache between pull requests
+
+      - name: npm ci (exactly the lock file)
+        run: npm ci
+
+      - name: Type check
+        run: npm run typecheck
+
+      - name: ESLint
+        run: npm run lint
+
+      - name: Vitest
+        run: npm test
+
+      # The files that will go to S3
+      - name: Production build
+        run: npm run build
+```
+
 ## The README and the app's history
 
 The root README is now the **project's**: what it is, the architecture, the decisions, the roadmap, how to run it
@@ -213,6 +336,147 @@ Right after `dependabot.yml` reached `main`, Dependabot opened four pull request
 - **Two `gh` messages that looked like errors, but were not:** `not a git repository` when the local Dependabot
   branches were deleted from outside the repository folder (`git rev-parse` in the repository showed nothing was
   wrong), and a closed PR still listed as open for a few seconds (`gh pr list` lags; `gh pr view 6` said `CLOSED`).
+
+### The code, with its comments
+
+The whole configuration, with the `ignore` rules and their reasons.
+
+`.github/dependabot.yml`
+
+```yaml
+# Dependabot: opens pull requests when a dependency has a newer version.
+# Docs: https://docs.github.com/en/code-security/dependabot/working-with-dependabot/dependabot-options-reference
+#
+# NOT covered here: Helm chart versions (LB controller, Karpenter, Envoy Gateway). They are in the
+# git-ignored terraform.tfvars, so check them by hand: helm search repo / helm show chart.
+version: 2
+
+updates:
+  # GitHub Actions: the workflows pin every action to a full commit SHA with the version in a comment,
+  # e.g. actions/checkout@<sha> # v5.0.0. Dependabot updates the SHA and the comment together.
+  - package-ecosystem: github-actions
+    directory: / # means .github/workflows/
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Budapest
+    cooldown:
+      default-days: 7 # wait a week after a release (a hijacked release is usually pulled by then)
+    groups:
+      github-actions: # all action updates in ONE pull request
+        patterns: ["*"]
+    commit-message:
+      prefix: ci
+
+  # Terraform providers: updates the .terraform.lock.hcl of each ROOT.
+  # Modules are not listed: they only set a minimum (>= 6.0), the roots pin the version.
+  - package-ecosystem: terraform
+    directories:
+      - /terraform/bootstrap
+      - /terraform/infra
+      - /terraform/platform
+      - /terraform/account
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Budapest
+    cooldown:
+      default-days: 7
+    groups:
+      terraform-providers: # aws, helm, kubernetes in ONE pull request
+        patterns: ["*"]
+    commit-message:
+      prefix: terraform
+
+  # ---------- The application ----------
+  # Python packages of the backend: uv.lock (uv's own lock format)
+  - package-ecosystem: uv
+    directory: /apps/backend
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Budapest
+    cooldown:
+      default-days: 7
+    ignore:
+      # Django stays on the LTS line (5.2, supported until April 2028): a new major is a planned upgrade (the next
+      # LTS), not a weekly bump. Bug and security fixes of 5.2.x still come.
+      - dependency-name: django
+        update-types: ["version-update:semver-major"]
+    groups:
+      backend-python: # Django, DRF, gunicorn, the dev tools: ONE pull request
+        patterns: ["*"]
+    commit-message:
+      prefix: backend
+
+  # npm packages of the frontend: package-lock.json
+  - package-ecosystem: npm
+    directory: /apps/frontend
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Budapest
+    cooldown:
+      default-days: 7
+    ignore:
+      # typescript-eslint supports typescript <6.1 (its peer dependency): TypeScript 7 waits for it (frontend README)
+      - dependency-name: typescript
+        update-types: ["version-update:semver-major"]
+    groups:
+      frontend-npm:
+        patterns: ["*"]
+    commit-message:
+      prefix: frontend
+
+  # Base images: the backend Dockerfile (python, uv) and the local stack (postgres, nginx).
+  # postgres: only the minor and patch version; the major must stay the one of RDS (18).
+  - package-ecosystem: docker
+    directory: /apps/backend
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Budapest
+    cooldown:
+      default-days: 7
+    ignore:
+      # Python: only patch releases. A new minor (3.14 -> 3.15) also changes requires-python, .python-version and
+      # needs Django's support: a planned upgrade.
+      - dependency-name: python
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      # uv is pinned in TWO places: this Dockerfile and app-ci.yml (setup-uv). Dependabot would bump only one:
+      # update both by hand, together.
+      - dependency-name: "*astral-sh/uv" # with or without the ghcr.io registry in the name
+    groups:
+      backend-images:
+        patterns: ["*"]
+    commit-message:
+      prefix: backend
+  - package-ecosystem: docker-compose
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Budapest
+    cooldown:
+      default-days: 7
+    ignore:
+      - dependency-name: postgres
+        update-types: ["version-update:semver-major"] # the major follows RDS, changed by hand together with it
+      # nginx: the stable line (even minor, 1.30); an odd minor (1.31) is the mainline
+      - dependency-name: nginxinc/nginx-unprivileged
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+    groups:
+      local-stack:
+        patterns: ["*"]
+    commit-message:
+      prefix: local
+```
 
 ## A guide before phase B: Helm, Kustomize and Terraform
 
@@ -339,6 +603,46 @@ jobs:
   skipped (grey, not red).
 - **Checked before the push:** `actionlint` clean; `zizmor` 1.33.1: no findings (one ignored on purpose, above).
 
+### The code, with its comments
+
+The caller workflow of B4, whole.
+
+`.github/workflows/app-backend.yml`
+
+```yaml
+# The backend's image: after every merge that changes apps/backend/, build it and push it to ECR as
+# helpdesk/backend:<git sha>, with the template's reusable workflow (ecr-push.yml).
+# Only from main: the gha-ecr-push role trusts only sub = repo:<owner>/<repo>:ref:refs/heads/main.
+# Skipped (not failed) while vars.CI_AWS_ENABLED is not 'true', i.e. while nothing runs in AWS.
+# The frontend has no image: it is built and uploaded to S3 by the deploy workflow (phase F).
+name: app-backend-image
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - apps/backend/**
+      - .github/workflows/app-backend.yml
+      - .github/workflows/ecr-push.yml
+
+permissions: {}
+
+jobs:
+  image:
+    permissions:
+      contents: read
+      id-token: write # passed on to ecr-push.yml: the OIDC token for AWS
+    # zizmor (self-repository, low) suggests GitHub's newer `$/` form; `./` is the form actionlint and the
+    # template's README know, and it means the same: this repository, at the same commit.
+    uses: ./.github/workflows/ecr-push.yml # zizmor: ignore[self-repository]
+    with:
+      app: backend # the folder under apps/ and the ECR repository helpdesk/backend
+    secrets:
+      # Only the one secret it needs (not `secrets: inherit`, which would pass every repository secret).
+      # A repository secret, like the others of the template (terraform-pr.yml explains why).
+      AWS_ROLE_ECR_PUSH_ARN: ${{ secrets.AWS_ROLE_ECR_PUSH_ARN }} # zizmor: ignore[secrets-outside-env]
+```
+
 ## Phase C1: the app root's skeleton
 
 `terraform/app/` is the project's own Terraform root: everything this application needs in AWS (database, bucket,
@@ -401,6 +705,153 @@ the database's rule (C2) means "from any pod of the cluster", and nothing outsid
 
 **Offline:** `terraform init -backend=false` and `terraform validate` need no AWS access. `plan` needs the cluster,
 so it runs in phase H.
+
+### The code, with its comments
+
+Every file of C1 as it was written (the database and the frontend parts of these files are in C2 and C3).
+
+`terraform/app/versions.tf`
+
+```hcl
+terraform {
+  required_version = "~> 1.16"
+
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 6.0" # the same major version as the other roots
+    }
+  }
+
+  # Partial configuration, like infra and platform: the bucket comes from backend.hcl.
+  # The same bucket, its own key: the app's state is a separate file, destroyed and rebuilt on its own.
+  backend "s3" {
+    key          = "app/terraform.tfstate"
+    use_lockfile = true # a lock file next to the state in S3: two applies cannot run at the same time
+    encrypt      = true
+  }
+}
+```
+
+`terraform/app/providers.tf`
+
+```hcl
+provider "aws" {
+  region = var.region
+
+  # On every AWS resource of this root. Component tells the app's resources from the platform's:
+  # the cost reports and teardown.sh filter by these tags.
+  default_tags {
+    tags = {
+      Project   = var.project_name
+      Owner     = var.owner
+      ManagedBy = "terraform"
+      Component = "app"
+    }
+  }
+}
+```
+
+`terraform/app/variables.tf (C1 part)`
+
+```hcl
+# No defaults on purpose: every value comes from terraform.tfvars (like the other roots).
+
+variable "project_name" {
+  description = "Short project name (the same as in terraform/infra/)."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[a-z][a-z0-9-]{1,18}[a-z0-9]$", var.project_name))
+    error_message = "project_name must be 3-20 chars: lowercase letters, digits and hyphens, starting with a letter."
+  }
+}
+
+variable "owner" {
+  description = "A short handle (not an e-mail): the Owner tag on every resource."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[a-z][a-z0-9-]{1,31}$", var.owner))
+    error_message = "owner must be 2-32 chars: lowercase letters, digits and hyphens, starting with a letter."
+  }
+}
+
+variable "region" {
+  description = "AWS region (the same as in terraform/infra/)."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[a-z]{2}(-[a-z]+)+-[0-9]$", var.region))
+    error_message = "region must look like an AWS region, e.g. eu-west-1."
+  }
+}
+
+variable "cluster_name" {
+  description = "Name of the EKS cluster created by terraform/infra/ (infra: terraform output -raw cluster_name)."
+  type        = string
+}
+```
+
+`terraform/app/cluster.tf`
+
+```hcl
+# ==========================================================================================
+# What this root reads from the platform: looked up in AWS by the cluster's NAME, not from the
+# infra root's state (terraform_remote_state). The state would give every infra output, and
+# reading it needs access to the whole state file; a data source needs only eks:DescribeCluster.
+# The cluster must exist: until then this root can be validated, not planned (like terraform/platform/).
+# ==========================================================================================
+data "aws_eks_cluster" "this" {
+  name = var.cluster_name
+}
+
+locals {
+  vpc_id = data.aws_eks_cluster.this.vpc_config[0].vpc_id
+
+  # The cluster was created in the PRIVATE subnets only (infra: modules/eks, subnet_ids):
+  # the database goes there too, out of reach from the internet.
+  private_subnet_ids = data.aws_eks_cluster.this.vpc_config[0].subnet_ids
+
+  # Every node has this security group: the system nodes (EKS adds it) and the Karpenter nodes
+  # (found by the karpenter.sh/discovery tag). Pods use their node's security group, so the
+  # database will allow port 5432 from this group only (phase C2).
+  cluster_security_group_id = data.aws_eks_cluster.this.vpc_config[0].cluster_security_group_id
+}
+```
+
+`terraform/app/outputs.tf (C1 part)`
+
+```hcl
+# What the root found: the first check after an apply (terraform -chdir=terraform/app output).
+output "vpc_id" {
+  description = "The platform's VPC (read from the cluster)."
+  value       = local.vpc_id
+}
+
+output "private_subnet_ids" {
+  description = "The private subnets of the cluster: the database goes here."
+  value       = local.private_subnet_ids
+}
+
+output "cluster_security_group_id" {
+  description = "The security group of every node: the only source allowed to the database."
+  value       = local.cluster_security_group_id
+}
+```
+
+`terraform/app/terraform.tfvars.example (C1 part)`
+
+```hcl
+# Copy to terraform.tfvars (git-ignored) and set your own values:
+#   cp terraform.tfvars.example terraform.tfvars
+# project_name, owner and region: the same as in terraform/infra/ and terraform/platform/
+project_name = "my-project"
+owner        = "my-name"
+region       = "eu-west-1"
+# terraform/infra/: terraform output -raw cluster_name (the same as in terraform/platform/)
+cluster_name = "my-project-eks"
+```
 
 ## Phase C2: the database (RDS PostgreSQL)
 
@@ -487,6 +938,138 @@ TOTAL while it runs                                   0.383 USD/h
 
 The database prices are AWS list prices (eu-west-1: 0.018 USD/h for the instance, 0.127 USD per GB-month of
 gp3, 0.40 USD per secret-month); the other lines are measured from a bill. Phase H checks them against the bill.
+
+### The code, with its comments
+
+What C2 added, whole.
+
+`terraform/app/variables.tf (C2 part)`
+
+```hcl
+# ---------- The database (RDS PostgreSQL) ----------
+variable "db_instance_class" {
+  description = "RDS instance class, e.g. db.t4g.micro (2 vCPU burstable, 1 GiB: enough for a lab)."
+  type        = string
+}
+
+variable "db_engine_version" {
+  description = "PostgreSQL MAJOR version only, e.g. \"18\": RDS picks the newest minor and updates it in the maintenance window."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[0-9]+$", var.db_engine_version))
+    error_message = "db_engine_version must be a major version only, e.g. \"18\" (the minor is updated automatically)."
+  }
+}
+
+variable "db_allocated_storage_gb" {
+  description = "The database's disk in GB (gp3). 20 is the minimum of RDS gp3."
+  type        = number
+
+  validation {
+    condition     = var.db_allocated_storage_gb >= 20 && var.db_allocated_storage_gb <= 100
+    error_message = "db_allocated_storage_gb must be 20-100 (a lab: more only costs money)."
+  }
+}
+```
+
+`terraform/app/database.tf`
+
+```hcl
+# ==========================================================================================
+# The database: RDS PostgreSQL in the private subnets, reachable only from the cluster's pods.
+# ==========================================================================================
+
+# The subnets RDS may put the database in: the cluster's private subnets. RDS wants at least two
+# zones even for a single-zone database, so that Multi-AZ can be switched on later.
+resource "aws_db_subnet_group" "this" {
+  name       = "${var.project_name}-db"
+  subnet_ids = local.private_subnet_ids
+}
+
+# The database's firewall. No rules inside this block: each rule is a resource of its own below
+# (the AWS provider's recommended way). Without an egress block Terraform also removes the
+# default "allow all out" rule: a database only answers, it never opens a connection
+# (security groups are stateful: the answer to an allowed connection is always let out).
+resource "aws_security_group" "db" {
+  name        = "${var.project_name}-db"
+  description = "PostgreSQL, reachable only from the EKS nodes"
+  vpc_id      = local.vpc_id
+}
+
+# In: port 5432, only from the nodes' security group, so only from the pods (cluster.tf).
+resource "aws_vpc_security_group_ingress_rule" "db_from_nodes" {
+  security_group_id            = aws_security_group.db.id
+  description                  = "PostgreSQL from the EKS nodes (pods)"
+  referenced_security_group_id = local.cluster_security_group_id
+  ip_protocol                  = "tcp"
+  from_port                    = 5432
+  to_port                      = 5432
+}
+
+resource "aws_db_instance" "this" {
+  identifier = "${var.project_name}-db"
+
+  engine                     = "postgres"
+  engine_version             = var.db_engine_version # the major only: RDS picks the minor
+  auto_minor_version_upgrade = true                  # and keeps it up to date (the maintenance window)
+  instance_class             = var.db_instance_class
+
+  allocated_storage = var.db_allocated_storage_gb
+  storage_type      = "gp3"
+  storage_encrypted = true # with the AWS-managed key (aws/rds): free, nothing to manage
+
+  db_name  = "helpdesk" # the database the app uses (DB_NAME); only letters and digits are allowed
+  username = "helpdesk" # the master user (DB_USER)
+  # The password: RDS generates it and keeps it in Secrets Manager. It is never in the code,
+  # in the tfvars or in the Terraform state. The app gets it through External Secrets (phase D).
+  manage_master_user_password = true
+
+  db_subnet_group_name   = aws_db_subnet_group.this.name
+  vpc_security_group_ids = [aws_security_group.db.id]
+  publicly_accessible    = false # no public IP: reachable only inside the VPC
+  multi_az               = false # one zone (a lab). Production: true, a standby in another zone at twice the price
+
+  backup_retention_period = 1 # automated backups for 1 day: free up to the size of the database
+
+  # A lab, destroyed after every session: no final snapshot and no deletion protection.
+  # Production: skip_final_snapshot = false, deletion_protection = true.
+  skip_final_snapshot      = true
+  deletion_protection      = false
+  delete_automated_backups = true
+
+  apply_immediately = true # changes now, not in the next maintenance window
+}
+```
+
+`terraform/app/outputs.tf (C2 part)`
+
+```hcl
+# ---------- The database: what the app's Kubernetes objects need (phases D and E) ----------
+output "db_host" {
+  description = "The database's DNS name (DB_HOST). Private: resolves only inside the VPC."
+  value       = aws_db_instance.this.address
+}
+
+output "db_port" {
+  description = "The database's port (DB_PORT)."
+  value       = aws_db_instance.this.port
+}
+
+output "db_master_secret_arn" {
+  description = "The Secrets Manager secret RDS keeps the password in (username, password): External Secrets reads it."
+  value       = aws_db_instance.this.master_user_secret[0].secret_arn
+}
+```
+
+`terraform/app/terraform.tfvars.example (C2 part)`
+
+```hcl
+# ---------- The database (RDS PostgreSQL) ----------
+db_instance_class       = "db.t4g.micro"
+db_engine_version       = "18" # the major only: the same as postgres:18 in docker-compose and CI
+db_allocated_storage_gb = 20
+```
 
 ## The check questions in their own file
 
@@ -587,6 +1170,148 @@ condition {
   test     = "StringEquals"
   variable = "AWS:SourceArn"
   values   = [aws_cloudfront_distribution.frontend.arn]
+}
+```
+
+### The code, with its comments
+
+The bucket, its access and the function. The distribution, with the C3b additions, is in C3b's code section.
+
+`terraform/app/frontend.tf (the bucket, OAC, policy, function)`
+
+```hcl
+# ==========================================================================================
+# The frontend: the built React app (static files) in a private S3 bucket, served by CloudFront.
+# Nobody reaches the bucket directly: only this CloudFront distribution may read it (OAC).
+# The address is CloudFront's own: https://<id>.cloudfront.net (no domain of our own, no certificate to manage).
+# ==========================================================================================
+
+data "aws_caller_identity" "current" {}
+
+# ---------- The bucket ----------
+# Bucket names are global across all AWS accounts: the account ID and the region make it unique
+# (the same pattern as the state bucket).
+resource "aws_s3_bucket" "frontend" {
+  bucket = "${var.project_name}-frontend-${data.aws_caller_identity.current.account_id}-${var.region}"
+
+  # A lab: the files are only a build output (CI uploads them again), so destroy may empty the bucket.
+  force_destroy = true
+}
+
+# All four switches on: no public ACL, no public bucket policy, whatever is written later.
+resource "aws_s3_bucket_public_access_block" "frontend" {
+  bucket = aws_s3_bucket.frontend.id
+
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+# ACLs off: only the bucket policy decides who may read (the default for new buckets, written out).
+resource "aws_s3_bucket_ownership_controls" "frontend" {
+  bucket = aws_s3_bucket.frontend.id
+
+  rule {
+    object_ownership = "BucketOwnerEnforced"
+  }
+}
+
+# Encrypted with S3's own key (SSE-S3): free, and CloudFront can read it through OAC without a KMS key policy.
+resource "aws_s3_bucket_server_side_encryption_configuration" "frontend" {
+  bucket = aws_s3_bucket.frontend.id
+
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+  }
+}
+
+# ---------- Who may read it: only our distribution ----------
+# Origin Access Control: CloudFront signs every request to S3 (SigV4), S3 checks the signature.
+resource "aws_cloudfront_origin_access_control" "frontend" {
+  name                              = "${var.project_name}-frontend"
+  description                       = "CloudFront reads the frontend bucket"
+  origin_access_control_origin_type = "s3"
+  signing_behavior                  = "always"
+  signing_protocol                  = "sigv4"
+}
+
+data "aws_iam_policy_document" "frontend_bucket" {
+  statement {
+    sid       = "CloudFrontReadsTheFiles"
+    actions   = ["s3:GetObject"]
+    resources = ["${aws_s3_bucket.frontend.arn}/*"]
+
+    principals {
+      type        = "Service"
+      identifiers = ["cloudfront.amazonaws.com"]
+    }
+
+    # Not any CloudFront distribution of any account: only this one.
+    condition {
+      test     = "StringEquals"
+      variable = "AWS:SourceArn"
+      values   = [aws_cloudfront_distribution.frontend.arn]
+    }
+  }
+}
+
+resource "aws_s3_bucket_policy" "frontend" {
+  bucket = aws_s3_bucket.frontend.id
+  policy = data.aws_iam_policy_document.frontend_bucket.json
+
+  # The public access block first: with it, a policy that made the bucket public would be refused.
+  depends_on = [aws_s3_bucket_public_access_block.frontend]
+}
+
+# ---------- The SPA routes ----------
+resource "aws_cloudfront_function" "spa_routing" {
+  name    = "${var.project_name}-spa-routing"
+  runtime = "cloudfront-js-2.0"
+  comment = "React routes without a file (/tickets/42) get index.html"
+  publish = true
+  code    = file("${path.module}/functions/spa-routing.js")
+}
+```
+
+`terraform/app/functions/spa-routing.js`
+
+```js
+// CloudFront Function, viewer request: the React app's routes (/tickets/42) are not files in the bucket.
+// A path whose last part has no dot gets the app's index.html; the browser keeps its URL and React Router
+// shows the page. Paths with a dot (/assets/index-3f2c1ab.js, /favicon.ico) are files: left as they are.
+// Runtime cloudfront-js-2.0: plain JavaScript, no imports, a few milliseconds at most.
+function handler(event) {
+  var request = event.request;
+  var lastPart = request.uri.split("/").pop();
+
+  if (lastPart.indexOf(".") === -1) {
+    request.uri = "/index.html";
+  }
+
+  return request;
+}
+```
+
+`terraform/app/outputs.tf (C3 part)`
+
+```hcl
+# ---------- The frontend: what the deploy workflow needs (phase F) ----------
+output "frontend_url" {
+  description = "The app's address: CloudFront's own domain."
+  value       = "https://${aws_cloudfront_distribution.frontend.domain_name}"
+}
+
+output "frontend_bucket_name" {
+  description = "The bucket the deploy uploads the built frontend to."
+  value       = aws_s3_bucket.frontend.bucket
+}
+
+output "cloudfront_distribution_id" {
+  description = "The distribution: the deploy invalidates index.html here after an upload."
+  value       = aws_cloudfront_distribution.frontend.id
 }
 ```
 
@@ -691,3 +1416,166 @@ domain (the `frontend_url` output); the HTTPRoute matches the path `/api` only, 
 
 **To check in phase H:** the NLB's security group (made by the LB Controller) lets in the VPC's addresses, where the
 VPC origin's network interfaces are; and a request to the NLB from outside the VPC gets no answer at all.
+
+### The code, with its comments
+
+The new file and the whole distribution: both origins, both behaviors.
+
+`terraform/app/api.tf`
+
+```hcl
+# ==========================================================================================
+# The API: CloudFront sends /api/* to the platform's Gateway (Envoy) through a VPC origin.
+# The Gateway's NLB is INTERNAL (platform tfvars: gateway.scheme = "internal"): it has no public
+# address at all. CloudFront reaches it from inside the VPC, over AWS's own network, so nobody
+# can skip CloudFront, and no secret has to be shared between CloudFront and the Gateway.
+# ==========================================================================================
+
+# The NLB is made by the AWS Load Balancer Controller for Envoy's Service, not by Terraform, so it is
+# looked up by the tags the controller puts on every load balancer it makes. Envoy's is the only
+# LoadBalancer Service in the cluster; if a second one ever appears, this lookup stops with an error
+# ("multiple load balancers") instead of picking one of them.
+data "aws_lb" "gateway" {
+  tags = {
+    "elbv2.k8s.aws/cluster"    = var.cluster_name
+    "service.k8s.aws/resource" = "LoadBalancer"
+  }
+}
+
+# The VPC origin: CloudFront puts its own network interfaces into the VPC and talks to the internal
+# NLB through them. Creating and deleting it takes 10-15 minutes each (CloudFront deploys it everywhere).
+resource "aws_cloudfront_vpc_origin" "gateway" {
+  vpc_origin_endpoint_config {
+    # Our own label, shown in the CloudFront console.
+    name = "${var.project_name}-gateway"
+    # Which load balancer: the internal NLB found above.
+    arn = data.aws_lb.gateway.arn
+    # The Gateway listens on HTTP 80 only (the template's listener). The traffic stays inside AWS.
+    http_port              = 80
+    https_port             = 443
+    origin_protocol_policy = "http-only"
+
+    # Required even with http-only: the TLS versions CloudFront would use towards the origin over HTTPS.
+    origin_ssl_protocols {
+      items    = ["TLSv1.2"]
+      quantity = 1
+    }
+  }
+}
+
+# AWS's managed policies for an API: nothing cached, and every part of the request passed on.
+data "aws_cloudfront_cache_policy" "caching_disabled" {
+  name = "Managed-CachingDisabled"
+}
+
+# Every header (Host and Authorization too), every cookie, every query string goes to the backend.
+# Host stays the viewer's (<id>.cloudfront.net): Django checks it against ALLOWED_HOSTS (phase E).
+data "aws_cloudfront_origin_request_policy" "all_viewer" {
+  name = "Managed-AllViewer"
+}
+```
+
+`terraform/app/frontend.tf (the managed policies and the distribution)`
+
+```hcl
+# ---------- The distribution ----------
+# AWS's managed policies, looked up by name: caching for static files, and the usual security headers.
+data "aws_cloudfront_cache_policy" "caching_optimized" {
+  name = "Managed-CachingOptimized"
+}
+
+data "aws_cloudfront_response_headers_policy" "security_headers" {
+  name = "Managed-SecurityHeadersPolicy"
+}
+
+resource "aws_cloudfront_distribution" "frontend" {
+  enabled = true
+  # The name shown in the console's list of distributions.
+  comment = "${var.project_name}: frontend (S3) and API (Gateway)"
+  # What https://<id>.cloudfront.net/ (no path) returns.
+  default_root_object = "index.html"
+  # Edge locations in Europe and North America only: the cheapest price class.
+  price_class = "PriceClass_100"
+  # HTTP/2 and HTTP/3 (QUIC) to the browsers: fewer round trips. And answers on IPv6 too, at no extra cost.
+  http_version    = "http2and3"
+  is_ipv6_enabled = true
+
+  # ---------- Where the files come from: an "origin" (C3b adds a second one, the NLB) ----------
+  origin {
+    # Our own label: the behaviors below refer to the origin by it.
+    origin_id = "frontend-s3"
+    # The bucket's address in its region.
+    domain_name = aws_s3_bucket.frontend.bucket_regional_domain_name
+    # Sign every request to the bucket (the OAC above): this is what the bucket policy lets in.
+    origin_access_control_id = aws_cloudfront_origin_access_control.frontend.id
+  }
+
+  # The second origin: the platform's Gateway through the VPC origin (api.tf).
+  origin {
+    # Our own label: the /api/* behavior below refers to the origin by it.
+    origin_id = "gateway-nlb"
+    # The NLB's DNS name. It is private, but CloudFront resolves it inside the VPC.
+    domain_name = data.aws_lb.gateway.dns_name
+
+    vpc_origin_config {
+      vpc_origin_id = aws_cloudfront_vpc_origin.gateway.id
+    }
+  }
+
+  # ---------- What to do with a request: a "behavior" (this one: every path; C3b adds /api/*) ----------
+  default_cache_behavior {
+    # Send the request to the origin above.
+    target_origin_id = "frontend-s3"
+    # http:// gets a 301 redirect to https://.
+    viewer_protocol_policy = "redirect-to-https"
+    # Read only: static files take no POST or DELETE. Both methods are cached at the edge.
+    allowed_methods = ["GET", "HEAD"]
+    cached_methods  = ["GET", "HEAD"]
+    # gzip / brotli for the browsers that accept it: smaller JS and CSS.
+    compress = true
+
+    # How long an edge location keeps a file, and what the cache key is (AWS-managed: the path only).
+    cache_policy_id = data.aws_cloudfront_cache_policy.caching_optimized.id
+    # Headers added to every answer: HSTS, X-Content-Type-Options, X-Frame-Options, Referrer-Policy...
+    response_headers_policy_id = data.aws_cloudfront_response_headers_policy.security_headers.id
+
+    # Runs before the cache is even checked: /tickets/42 becomes /index.html (functions/spa-routing.js).
+    function_association {
+      event_type   = "viewer-request"
+      function_arn = aws_cloudfront_function.spa_routing.arn
+    }
+  }
+
+  # ---------- /api/*: to the backend (Django: the API, the admin, the admin's static files) ----------
+  # An ordered behavior is checked before the default one: /api/* goes here, everything else to S3.
+  ordered_cache_behavior {
+    path_pattern     = "/api/*"
+    target_origin_id = "gateway-nlb"
+    # https-only, not redirect-to-https: a 301 for a POST would make the browser send it again as a GET.
+    viewer_protocol_policy = "https-only"
+    # Every method: the API writes (POST, PATCH, DELETE). Only GET and HEAD could be cached at all.
+    allowed_methods = ["GET", "HEAD", "OPTIONS", "PUT", "POST", "PATCH", "DELETE"]
+    cached_methods  = ["GET", "HEAD"]
+    compress        = true
+
+    # Nothing cached: the answers belong to the logged-in user (api.tf).
+    cache_policy_id = data.aws_cloudfront_cache_policy.caching_disabled.id
+    # The whole request passed on: Host, Authorization, cookies, query strings (api.tf).
+    origin_request_policy_id = data.aws_cloudfront_origin_request_policy.all_viewer.id
+    # The same security headers as the frontend's answers.
+    response_headers_policy_id = data.aws_cloudfront_response_headers_policy.security_headers.id
+  }
+
+  # A required block: no country is blocked.
+  restrictions {
+    geo_restriction {
+      restriction_type = "none"
+    }
+  }
+
+  # CloudFront's own certificate for *.cloudfront.net: no domain, no ACM certificate.
+  viewer_certificate {
+    cloudfront_default_certificate = true
+  }
+}
+```
