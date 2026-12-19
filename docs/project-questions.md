@@ -15,6 +15,7 @@ The platform's questions (the cluster, Karpenter, the Gateway, Argo CD...) are i
 3. [Phase B: the platform's settings and the image pipeline](#3-phase-b-the-platforms-settings-and-the-image-pipeline)
 4. [Phase C1: the app root's skeleton](#4-phase-c1-the-app-roots-skeleton)
 5. [Phase C2: the database](#5-phase-c2-the-database)
+6. [Phase C3a: the frontend (S3 + CloudFront)](#6-phase-c3a-the-frontend-s3--cloudfront)
 
 ---
 
@@ -154,5 +155,43 @@ next destroy would try to make a snapshot with the same name, which already exis
 
 **The trap:** "it would run into an error" was a guess, and right. The cost and the leftover snapshot are the other
 half.
+
+</details>
+
+## 6. Phase C3a: the frontend (S3 + CloudFront)
+
+Notes: "Phase C3a: the frontend (S3 + CloudFront)"
+
+**6.1** Somebody finds the bucket's name and opens `https://<bucket>.s3.eu-west-1.amazonaws.com/index.html`. What
+happens, and what stops them?
+
+<details><summary>Answer</summary>
+
+`403 AccessDenied`. The bucket policy allows `s3:GetObject` to one principal only: the CloudFront service, and only
+when the request comes from our distribution (`AWS:SourceArn`). A browser's request is unsigned, so it is nobody's.
+The public access block makes sure no later policy or ACL can open the bucket to everyone.
+
+</details>
+
+**6.2** The user is on `/tickets/42` and presses refresh. What would they see without the CloudFront Function, and
+why not a 404?
+
+<details><summary>Answer</summary>
+
+An S3 error page in XML, `AccessDenied`. There is no `tickets/42` key in the bucket: the page exists only in the
+React app. S3 answers 403 instead of 404 because the policy does not allow `s3:ListBucket`: without it S3 does not
+tell whether a key exists. The function rewrites every path without a file extension to `/index.html`, the browser
+keeps its URL, and React Router shows the ticket.
+
+</details>
+
+**6.3** Why does the bucket policy need the `AWS:SourceArn` condition? The principal is already
+`cloudfront.amazonaws.com`.
+
+<details><summary>Answer</summary>
+
+`cloudfront.amazonaws.com` is every CloudFront distribution of every AWS account. Without the condition anybody could
+create a distribution with our bucket as its origin and OAC, and read the files through it (the "confused deputy"
+problem). The condition narrows it to one distribution: ours.
 
 </details>

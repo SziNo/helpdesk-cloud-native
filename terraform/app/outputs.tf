@@ -14,7 +14,6 @@ output "cluster_security_group_id" {
   value       = local.cluster_security_group_id
 }
 
-
 # ---------- The database: what the app's Kubernetes objects need (phases D and E) ----------
 output "db_host" {
   description = "The database's DNS name (DB_HOST). Private: resolves only inside the VPC."
@@ -29,4 +28,20 @@ output "db_port" {
 output "db_master_secret_arn" {
   description = "The Secrets Manager secret RDS keeps the password in (username, password): External Secrets reads it."
   value       = aws_db_instance.this.master_user_secret[0].secret_arn
+}
+
+# ---------- The frontend: what the deploy workflow needs (phase F) ----------
+output "frontend_url" {
+  description = "The app's address: CloudFront's own domain."
+  value       = "https://${aws_cloudfront_distribution.frontend.domain_name}"
+}
+
+output "frontend_bucket_name" {
+  description = "The bucket the deploy uploads the built frontend to."
+  value       = aws_s3_bucket.frontend.bucket
+}
+
+output "cloudfront_distribution_id" {
+  description = "The distribution: the deploy invalidates index.html here after an upload."
+  value       = aws_cloudfront_distribution.frontend.id
 }

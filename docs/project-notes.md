@@ -494,3 +494,97 @@ Every step ends with a check question. From now on they are kept, with their ans
 `check-questions.md`. Where a first answer was wrong or half right, a **"The trap"** line says what it missed.
 The questions asked before this (phases A to C2) were collected into it at once. Every later pull request adds its
 own questions there, like it adds its notes here.
+
+## Phase C3a: the frontend (S3 + CloudFront)
+
+The built React app is only static files: a private S3 bucket keeps them, CloudFront serves them over HTTPS from its
+edge locations. Phase C3b adds the second route, `/api/*` to the backend through the NLB.
+
+| File                       | What                                                                                                  |
+| -------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `frontend.tf`              | the bucket and its locks, the OAC and the bucket policy, the CloudFront Function, the distribution    |
+| `functions/spa-routing.js` | the function's code: a path without a file extension gets `/index.html`                               |
+| `outputs.tf`               | `frontend_url`, `frontend_bucket_name`, `cloudfront_distribution_id`: what the deploy needs (phase F) |
+
+| Decision             | Chosen                                                                                     | Rejected                                                                                                                                     |
+| -------------------- | ------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| Who reads the bucket | only our distribution: OAC (signed requests) + a bucket policy with `AWS:SourceArn`        | S3 static website hosting: the bucket must be public, HTTP only; OAI: the older way, AWS recommends OAC                                      |
+| The address          | CloudFront's own `https://<id>.cloudfront.net`, its default certificate                    | an own domain: Route 53 zone (0.50 USD/month) and an ACM certificate in us-east-1; nothing to show that this does not                        |
+| The SPA routes       | a CloudFront Function on viewer request: no extension → `/index.html`                      | custom error responses (403/404 → `/index.html` with 200): they would also turn real errors of the API (phase C3b) into the app's page       |
+| Caching              | the managed `CachingOptimized` policy                                                      | an own cache policy: nothing to tune yet. `index.html` must not be cached for long: the deploy uploads it with `Cache-Control: no-cache` (F) |
+| Security headers     | the managed `SecurityHeadersPolicy` (HSTS, `X-Content-Type-Options`, `X-Frame-Options`...) | none: the browser would get no protection headers from a static bucket                                                                       |
+| Edge locations       | `PriceClass_100`: Europe and North America                                                 | all of them: more expensive per request, and nobody uses the app from elsewhere                                                              |
+| Encryption           | SSE-S3 (`AES256`)                                                                          | SSE-KMS: the KMS key policy would also have to let CloudFront decrypt, for no gain on public files                                           |
+| Versioning           | off                                                                                        | on: the files are a build output, the source is git; CI uploads them again                                                                   |
+| `force_destroy`      | `true`                                                                                     | `false`: `teardown.sh` would stop at a bucket that still has files                                                                           |
+
+**The cost:** the CloudFront free tier is permanent (1 TB out, 10 million requests and 2 million function runs a
+month), S3 is a few cents for a few MB. `cost-estimate.sh` has no line for them.
+
+**A slow destroy:** CloudFront first disables the distribution and waits until every edge location has dropped it;
+the destroy of this root takes several minutes because of it (phase C6 accounts for it in `teardown.sh`).
+
+### How it works
+
+**A request:** the browser asks `https://<id>.cloudfront.net/tickets/42`; the function rewrites it to
+`/index.html`; the edge location answers from its cache, or asks S3 with a signed request; S3 checks the signature
+and the bucket policy, and gives the file:
+
+```text
+browser ──HTTPS──► CloudFront edge ──viewer request──► spa-routing.js (/tickets/42 → /index.html)
+                         │ cache miss
+                         ▼ signed with SigV4 (OAC)
+                   S3 bucket (private) ── bucket policy: only cloudfront.amazonaws.com, only this distribution
+```
+
+**The distribution, block by block** (every line has its comment in `frontend.tf`):
+
+| Block / setting                     | What it does                                                                                |
+| ----------------------------------- | ------------------------------------------------------------------------------------------- |
+| `default_root_object`               | `/` with no path returns `index.html`                                                       |
+| `price_class`, `http_version`, IPv6 | where it is served from (Europe, North America), with which protocols                       |
+| `origin`                            | where the files come from: the bucket, with the OAC that signs the requests                 |
+| `default_cache_behavior`            | what happens with every request: HTTPS redirect, GET/HEAD only, compression, cache, headers |
+| `cache_policy_id`                   | how long the edge keeps a file, and the cache key (the path)                                |
+| `response_headers_policy_id`        | security headers on every answer                                                            |
+| `function_association`              | the SPA function, before the cache: `/tickets/42` → `/index.html`                           |
+| `restrictions`                      | a required block: no country blocked                                                        |
+| `viewer_certificate`                | CloudFront's own `*.cloudfront.net` certificate                                             |
+
+An **origin** is a place the files or answers come from; a **behavior** is a rule for a path pattern that says which
+origin to ask and how to cache. C3b adds a second pair: the NLB as an origin, and `/api/*` as a behavior.
+
+**The function** (`functions/spa-routing.js`): React Router's paths are not files in the bucket. Without it a page
+refresh on `/tickets/42` would ask S3 for a key that does not exist, and S3 answers `403 AccessDenied` (CloudFront
+may not list the bucket, so S3 does not even say "not found"):
+
+```js
+function handler(event) {
+  var request = event.request;
+  var lastPart = request.uri.split("/").pop();
+
+  if (lastPart.indexOf(".") === -1) {
+    request.uri = "/index.html";
+  }
+
+  return request;
+}
+```
+
+Tested before the commit: `/`, `/tickets/42`, `/login` → `/index.html`; `/assets/index-3f2c1ab.js`,
+`/favicon.ico` unchanged.
+
+**Only this distribution:** the condition stops the "confused deputy": without it any CloudFront distribution, of
+any AWS account, that signs with OAC could read our bucket:
+
+```hcl
+principals {
+  type        = "Service"
+  identifiers = ["cloudfront.amazonaws.com"]
+}
+condition {
+  test     = "StringEquals"
+  variable = "AWS:SourceArn"
+  values   = [aws_cloudfront_distribution.frontend.arn]
+}
+```
