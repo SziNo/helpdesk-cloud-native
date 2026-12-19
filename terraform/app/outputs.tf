@@ -67,3 +67,14 @@ output "external_secrets_role_arn" {
   description = "The role External Secrets gets through Pod Identity (phase D)."
   value       = module.external_secrets_role.role_arn
 }
+
+# ---------- The backend deploy (phase F) ----------
+output "github_deploy_role_arn" {
+  description = "The role the backend deploy job assumes: it may only start and watch the CodeBuild build."
+  value       = aws_iam_role.github_deploy.arn
+}
+
+output "deploy_project_name" {
+  description = "The CodeBuild project that deploys the backend from inside the VPC."
+  value       = aws_codebuild_project.deploy.name
+}

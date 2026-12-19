@@ -1,0 +1,33 @@
+# The backend deploy, run by CodeBuild INSIDE the VPC: it reaches the EKS API through the private endpoint.
+# Phase C5b: only the connection check (can this build reach the cluster, and what may it do there?).
+# Phase F adds the real steps: the migration Job, kubectl apply -k, the rollout.
+#
+# Input (an environment override from the GitHub workflow): COMMIT_SHA, the commit to deploy.
+# Set by Terraform (deploy.tf): CLUSTER_NAME, APP_NAMESPACE, KUBECTL_VERSION. Set by CodeBuild: AWS_REGION.
+version: 0.2
+
+env:
+  shell: bash
+
+phases:
+  install:
+    commands:
+      # kubectl at the version the tfvars pin (within one minor version of the cluster), checked against its
+      # published SHA-256: a changed or broken download stops the build.
+      - curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+      - curl -fsSLo /tmp/kubectl.sha256 "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl.sha256"
+      - echo "$(cat /tmp/kubectl.sha256)  /usr/local/bin/kubectl" | sha256sum --check
+      - chmod +x /usr/local/bin/kubectl
+
+  pre_build:
+    commands:
+      # The only input from outside: exactly 40 hex characters, or the build stops here.
+      - '[[ "${COMMIT_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || { echo "COMMIT_SHA must be a full commit SHA"; exit 1; }'
+      # kubeconfig for the build's own role (the access entry of deploy.tf)
+      - aws eks update-kubeconfig --name "$CLUSTER_NAME" --region "$AWS_REGION"
+
+  build:
+    commands:
+      # The connection check: the API answers through the private endpoint, and the role's rights are listed.
+      - kubectl version
+      - kubectl auth can-i --list --namespace "$APP_NAMESPACE"
