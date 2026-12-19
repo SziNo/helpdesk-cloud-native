@@ -90,7 +90,8 @@ k8s/apps/helpdesk/     the Kubernetes manifests (E)
 scripts/               build, check, destroy, cost: from the template, extended for the app root (C)
 .github/workflows/     app-ci (the app's checks), terraform-pr / terraform-apply / ecr-push (the template's),
                        the deployment (F)
-docs/                  project-notes.md (this project, step by step), app-history.md (MERN → Django),
+docs/                  project-notes.md (this project, step by step), project-questions.md (its check
+                       questions with answers), app-history.md (MERN → Django),
                        and the template's learning material (README.md: the learning path)
 ```
 
