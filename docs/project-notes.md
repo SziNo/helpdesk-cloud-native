@@ -2,7 +2,8 @@
 
 Every step of THIS project from the first preparation on, with its decisions and their alternatives, in the order it
 happened: what was done, why, what came out. The platform's decisions are in [notes.md](notes.md) (from the
-template); this file has only what the project adds.
+template); this file has only what the project adds. The check questions of every step, with their answers:
+[project-questions.md](project-questions.md).
 
 ## Preparation
 
@@ -485,3 +486,11 @@ TOTAL while it runs                                   0.383 USD/h
 
 The database prices are AWS list prices (eu-west-1: 0.018 USD/h for the instance, 0.127 USD per GB-month of
 gp3, 0.40 USD per secret-month); the other lines are measured from a bill. Phase H checks them against the bill.
+
+## The check questions in their own file
+
+Every step ends with a check question. From now on they are kept, with their answers, in
+[project-questions.md](project-questions.md): one section per phase, the same format as the template's
+`check-questions.md`. Where a first answer was wrong or half right, a **"The trap"** line says what it missed.
+The questions asked before this (phases A to C2) were collected into it at once. Every later pull request adds its
+own questions there, like it adds its notes here.
