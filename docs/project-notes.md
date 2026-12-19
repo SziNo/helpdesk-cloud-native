@@ -399,3 +399,89 @@ the database's rule (C2) means "from any pod of the cluster", and nothing outsid
 
 **Offline:** `terraform init -backend=false` and `terraform validate` need no AWS access. `plan` needs the cluster,
 so it runs in phase H.
+
+## Phase C2: the database (RDS PostgreSQL)
+
+The app's PostgreSQL in AWS: a managed RDS instance in the cluster's private subnets, reachable only from the pods.
+Written by hand in `terraform/app/`, block by block.
+
+| File                       | What was added                                                                                     |
+| -------------------------- | -------------------------------------------------------------------------------------------------- |
+| `variables.tf`             | `db_instance_class`, `db_engine_version` (major only, checked), `db_allocated_storage_gb` (20-100) |
+| `database.tf`              | the DB subnet group, the security group and its one rule, the RDS instance                         |
+| `outputs.tf`               | `db_host`, `db_port`, `db_master_secret_arn`: what phases D and E need                             |
+| `terraform.tfvars.example` | `db.t4g.micro`, `"18"`, `20`                                                                       |
+| `scripts/cost-estimate.sh` | a database line, if `terraform/app/terraform.tfvars` exists (ready-made)                           |
+
+| Decision                | Chosen                                                                                         | Rejected                                                                                                                                                                                  |
+| ----------------------- | ---------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The password            | `manage_master_user_password = true`: RDS generates it and keeps it in Secrets Manager         | `random_password` + `password`: the password would be in the state in plain text; `password_wo` (write-only) + an ephemeral random: not in the state, but storing and rotating it is ours |
+| Who the app connects as | the master user `helpdesk`, for now                                                            | a separate app role with fewer rights: it needs SQL run inside the VPC (a Job); an open point, after the app runs                                                                         |
+| The version             | `"18"`, the major only, `auto_minor_version_upgrade = true`                                    | an exact minor (`18.x`): it must be bumped by hand, and RDS retires old minors anyway                                                                                                     |
+| The size                | `db.t4g.micro` (Graviton, burstable), 20 GB gp3, one zone                                      | Multi-AZ: a standby in another zone, twice the price, for a lab that runs a few hours                                                                                                     |
+| Who may connect         | port 5432 from the cluster security group only                                                 | the VPC's CIDR: every address in the VPC; a public database with an IP allow list: never for this                                                                                         |
+| The rules               | `aws_vpc_security_group_ingress_rule`, a resource per rule; no egress rule                     | inline `ingress {}` blocks: the provider's older way, which cannot be mixed with separate rules                                                                                           |
+| Deleting                | `skip_final_snapshot = true`, `deletion_protection = false`, `delete_automated_backups = true` | the production settings (a final snapshot, deletion protection): `teardown.sh` would stop at the database, and the snapshots would stay and cost money                                    |
+| The parameter group     | the default one                                                                                | an own group: nothing to change yet (`rds.force_ssl` is already `1` by default from PostgreSQL 15)                                                                                        |
+
+**Open points for later phases:**
+
+- **The rotation:** RDS rotates the managed password every 7 days by default. A session runs a few hours, so it
+  does not hit us now; phase D decides how a new password reaches the pods (External Secrets' refresh, a restart).
+- **TLS:** `rds.force_ssl = 1` makes the database refuse plain connections. Django (libpq) uses `sslmode=prefer`
+  by default: it encrypts, but does not check the server's certificate. Phase E sets `PGSSLMODE` (`require`, or
+  `verify-full` with the RDS CA bundle) as an environment variable; the app's code does not change.
+- **A separate app role** with only the rights it needs (above).
+
+### How it works
+
+**Where the database may live:** a subnet group with the cluster's private subnets. RDS wants two zones in it even
+for a single-zone database (so Multi-AZ can be switched on later); `az_count = 2` (phase B) is enough for that:
+
+```hcl
+resource "aws_db_subnet_group" "this" {
+  name       = "${var.project_name}-db"
+  subnet_ids = local.private_subnet_ids # from cluster.tf (C1)
+}
+```
+
+**Who may connect:** an empty security group, then one rule. Without an `egress` block Terraform also deletes the
+"allow all out" rule AWS adds by default: the database only answers (security groups are stateful):
+
+```hcl
+resource "aws_vpc_security_group_ingress_rule" "db_from_nodes" {
+  security_group_id            = aws_security_group.db.id
+  referenced_security_group_id = local.cluster_security_group_id # every node, so every pod (C1)
+  ip_protocol                  = "tcp"
+  from_port                    = 5432
+  to_port                      = 5432
+}
+```
+
+**The password nobody types:** with `manage_master_user_password` RDS creates a Secrets Manager secret (named
+`rds!db-...`, JSON with `username` and `password`). Terraform only gets its ARN, so the password is not in the
+state:
+
+```hcl
+manage_master_user_password = true
+# ...
+output "db_master_secret_arn" {
+  value = aws_db_instance.this.master_user_secret[0].secret_arn # External Secrets reads this (phase D)
+}
+```
+
+**How the app will get the values** (phases D and E): `DB_HOST` and `DB_PORT` from the outputs into a ConfigMap,
+`DB_USER` and `DB_PASSWORD` from the secret through External Secrets, `DB_NAME` is `helpdesk`. The app's
+`settings.py` reads exactly these five variables, the same as in `docker compose`.
+
+### The cost
+
+`./scripts/cost-estimate.sh --app-nodes 1`, with `terraform/app/terraform.tfvars`:
+
+```text
+database: RDS db.t4g.micro, 20 GB gp3, its secret     0.022 USD/h
+TOTAL while it runs                                   0.383 USD/h
+```
+
+The database prices are AWS list prices (eu-west-1: 0.018 USD/h for the instance, 0.127 USD per GB-month of
+gp3, 0.40 USD per secret-month); the other lines are measured from a bill. Phase H checks them against the bill.

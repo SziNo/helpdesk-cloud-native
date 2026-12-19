@@ -154,7 +154,7 @@ gateway, observability on, GitOps off, one ECR repository (`backend`). Every val
 [project-notes, "Phase B"](docs/project-notes.md#phase-b-the-platforms-settings-and-the-image-pipeline).
 
 ```bash
-./scripts/cost-estimate.sh --app-nodes 1   # what it costs per hour: 0.361 USD/h without RDS (phase B)
+./scripts/cost-estimate.sh --app-nodes 1   # what it costs per hour: 0.383 USD/h with the database (phase C2)
 ./scripts/apply-all.sh                     # the platform (and, from phase C, the app root)
 ./scripts/smoke-test.sh                    # the platform works
 ./scripts/teardown.sh                      # everything down

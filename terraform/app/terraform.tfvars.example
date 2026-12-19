@@ -6,3 +6,8 @@ owner        = "my-name"
 region       = "eu-west-1"
 # terraform/infra/: terraform output -raw cluster_name (the same as in terraform/platform/)
 cluster_name = "my-project-eks"
+
+# ---------- The database (RDS PostgreSQL) ----------
+db_instance_class       = "db.t4g.micro"
+db_engine_version       = "18" # the major only: the same as postgres:18 in docker-compose and CI
+db_allocated_storage_gb = 20

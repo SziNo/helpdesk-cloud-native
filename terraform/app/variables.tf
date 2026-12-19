@@ -34,3 +34,30 @@ variable "cluster_name" {
   description = "Name of the EKS cluster created by terraform/infra/ (infra: terraform output -raw cluster_name)."
   type        = string
 }
+
+
+# ---------- The database (RDS PostgreSQL) ----------
+variable "db_instance_class" {
+  description = "RDS instance class, e.g. db.t4g.micro (2 vCPU burstable, 1 GiB: enough for a lab)."
+  type        = string
+}
+
+variable "db_engine_version" {
+  description = "PostgreSQL MAJOR version only, e.g. \"18\": RDS picks the newest minor and updates it in the maintenance window."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[0-9]+$", var.db_engine_version))
+    error_message = "db_engine_version must be a major version only, e.g. \"18\" (the minor is updated automatically)."
+  }
+}
+
+variable "db_allocated_storage_gb" {
+  description = "The database's disk in GB (gp3). 20 is the minimum of RDS gp3."
+  type        = number
+
+  validation {
+    condition     = var.db_allocated_storage_gb >= 20 && var.db_allocated_storage_gb <= 100
+    error_message = "db_allocated_storage_gb must be 20-100 (a lab: more only costs money)."
+  }
+}

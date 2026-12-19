@@ -13,3 +13,20 @@ output "cluster_security_group_id" {
   description = "The security group of every node: the only source allowed to the database."
   value       = local.cluster_security_group_id
 }
+
+
+# ---------- The database: what the app's Kubernetes objects need (phases D and E) ----------
+output "db_host" {
+  description = "The database's DNS name (DB_HOST). Private: resolves only inside the VPC."
+  value       = aws_db_instance.this.address
+}
+
+output "db_port" {
+  description = "The database's port (DB_PORT)."
+  value       = aws_db_instance.this.port
+}
+
+output "db_master_secret_arn" {
+  description = "The Secrets Manager secret RDS keeps the password in (username, password): External Secrets reads it."
+  value       = aws_db_instance.this.master_user_secret[0].secret_arn
+}
