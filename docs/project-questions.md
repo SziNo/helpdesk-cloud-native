@@ -21,6 +21,7 @@ The platform's questions (the cluster, Karpenter, the Gateway, Argo CD...) are i
 9. [Phase C5a: the roles (frontend upload, External Secrets)](#9-phase-c5a-the-roles-frontend-upload-external-secrets)
 10. [Phase C5b: the backend deploy through CodeBuild](#10-phase-c5b-the-backend-deploy-through-codebuild)
 11. [Phase C6: the lifecycle scripts learn the app root](#11-phase-c6-the-lifecycle-scripts-learn-the-app-root)
+12. [Phase D1: the app's place in the cluster](#12-phase-d1-the-apps-place-in-the-cluster)
 
 ---
 
@@ -433,5 +434,59 @@ convention is a guess, and not every load balancer type follows it.
 
 Step 5 comes after ~30 minutes of infra and platform. A wrong value found there costs that time (and money); found at
 the start it costs nothing, because nothing has been built yet. Fail fast, before the expensive part.
+
+</details>
+
+## 12. Phase D1: the app's place in the cluster
+
+Notes: "Phase D1: the app's place in the cluster (namespace, deploy rights, values from Terraform)"
+
+**12.1** Why does Terraform create the `helpdesk` namespace, and not the deploy build?
+
+<details><summary>Answer</summary>
+
+Creating a namespace is a cluster-wide right: the deploy would need more than its own namespace. And the namespace's
+labels are rules (`gateway-access`, `pod-security`): what the deploy can create, a bad commit can change. Made by a
+reviewed Terraform apply, they stay as decided.
+
+</details>
+
+**12.2** What does `pod-security.kubernetes.io/enforce: restricted` do, and what will the manifests have to contain?
+
+<details><summary>Answer</summary>
+
+The Pod Security admission refuses every pod in the namespace that breaks the `restricted` standard, at creation.
+The manifests (phase E) must run as non-root (`runAsNonRoot: true`; the image is user 10001), set
+`seccompProfile: RuntimeDefault`, `allowPrivilegeEscalation: false` and drop all capabilities.
+
+</details>
+
+**12.3** Why may the deploy not read Secrets or change RoleBindings, when it deploys the app that uses them?
+
+<details><summary>Answer</summary>
+
+It does not need to: the pods read the Secrets (`envFrom`), External Secrets writes them. A deploy that can read
+secrets can leak them in its build log. And a deploy that can change RoleBindings can give itself any right in the
+namespace: the Role would limit nothing.
+
+</details>
+
+**12.4** Why are `DB_HOST` and the CloudFront domain in a ConfigMap written by Terraform, not in the Kustomize files?
+
+<details><summary>Answer</summary>
+
+They exist only after this root's apply and change with every build of the lab. Terraform knows them (resource
+attributes) and writes them where the pods read them. In the Kustomize files they would have to be copied by hand,
+or synced by a script, after every build: a second copy that goes stale.
+
+</details>
+
+**12.5** `DJANGO_ALLOWED_HOSTS` is only the CloudFront domain. Why do the kubelet's probes, which send the pod's IP
+as the Host, still pass?
+
+<details><summary>Answer</summary>
+
+The app's `HealthCheckMiddleware` is the first middleware: it answers `/healthz` and `/readyz` before Django's host
+check runs. Every other request must carry the CloudFront domain as its Host.
 
 </details>

@@ -2846,3 +2846,328 @@ The complete changes, as `diff -u` (lines with `-` were removed, lines with `+` 
 +    -o jsonpath='{.items[0].metadata.annotations.service\.beta\.kubernetes\.io/aws-load-balancer-scheme}'
 +}
 ```
+
+## Phase D1: the app's place in the cluster (namespace, deploy rights, values from Terraform)
+
+Phase D gives the app root its first objects **inside** the cluster. It is split in two: **D1** (here) the
+namespace, the rights of the deploy build and a ConfigMap; **D2** External Secrets, which copies the two secrets into
+the namespace.
+
+### Why these are made by Terraform, not by the deploy
+
+The deploy (the CodeBuild build of C5b, filled in phase F) runs after every merge with the rights of the group
+`helpdesk-deployers`. Whatever it can create, a bad commit can change. So everything that decides **what the
+deploy may do** is made here, by a reviewed Terraform apply from my machine:
+
+| Object                                 | Made by               | Why there                                                                                          |
+| -------------------------------------- | --------------------- | -------------------------------------------------------------------------------------------------- |
+| the namespace and its labels           | Terraform (D1)        | the labels are rules: `gateway-access` lets routes in, `pod-security` refuses unsafe pods          |
+| the Role and the RoleBinding           | Terraform (D1)        | the deploy must not be able to give itself more rights                                             |
+| the ConfigMap `from-terraform`         | Terraform (D1)        | its values exist only in this root's AWS resources (the database's address, the CloudFront domain) |
+| the Secrets                            | External Secrets (D2) | nobody types or reads them: copied from Secrets Manager                                            |
+| Deployment, Service, HTTPRoute, Job... | the deploy (E, F)     | they change with every release                                                                     |
+
+### What was added
+
+| File           | What                                                                                                      |
+| -------------- | --------------------------------------------------------------------------------------------------------- |
+| `versions.tf`  | the `kubernetes` and `helm` providers (`~> 3.0`, like the platform root)                                  |
+| `providers.tf` | how Terraform logs in to the cluster: the same `aws eks get-token` login as the platform root             |
+| `namespace.tf` | the `helpdesk` namespace with its labels; the `deployer` Role and its binding to the group; the ConfigMap |
+
+| Decision                | Chosen                                                                                                              | Rejected, and why                                                                                                                                                         |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Who makes the namespace | Terraform                                                                                                           | the deploy (`kubectl create namespace`): it would need the right to create namespaces, a cluster-wide right, and it could leave the labels off or change them             |
+| Pod security            | `restricted` enforced on the namespace                                                                              | `baseline`: it still lets a pod run as root; no label: anything the cluster allows. The image already runs as user 10001, so the cost is a few lines in the manifests (E) |
+| The deploy's rights     | a Role listing exactly the app's object types, `kubectl apply`'s verbs on them, read-only on what the rollout makes | the built-in `edit` ClusterRole: no `HTTPRoute` (a CRD), but every Secret of the namespace readable; `admin`: it may also change RoleBindings                             |
+| Secrets                 | no right at all for the deploy                                                                                      | read access "to check them": a deploy that can read secrets can leak them in its log                                                                                      |
+| Values from AWS         | a ConfigMap written by Terraform, read whole by the Deployment (`envFrom`)                                          | in the Kustomize files: the database's address changes with every build of the lab; GitHub variables + a sync script: a second copy that goes stale                       |
+| TLS to the database     | `PGSSLMODE=require` (encrypted)                                                                                     | `verify-full` (also checks the certificate): needs the RDS CA bundle in the image, an open point for later; nothing: RDS would refuse the connection (`rds.force_ssl`)    |
+| `DJANGO_ALLOWED_HOSTS`  | only the CloudFront domain                                                                                          | `*`: Django would answer for any Host header (host header attacks in password reset links, cache poisoning)                                                               |
+| The provider login      | the same as the platform root: `aws eks get-token`, no stored token                                                 | a kubeconfig file: a second login to keep in sync, and Terraform would depend on what my kubeconfig points at                                                             |
+
+**A known limit:** the Role lets the deploy change ConfigMaps, so it could overwrite `from-terraform` too (RBAC
+cannot say "every ConfigMap except this one" without listing the others by name). The next `terraform apply` puts
+the values back, and the plan shows the difference: a drift that is visible, not a hidden right.
+
+**The kubelet's probes and `ALLOWED_HOSTS`:** a probe sends the pod's IP as the Host, which is not the CloudFront
+domain. That is fine: the app's `HealthCheckMiddleware` is the first middleware and answers `/healthz` and `/readyz`
+before Django's host check.
+
+### How it works
+
+**The labels are the rules.** The platform's Gateway lets routes in only from namespaces with `gateway-access=true`
+(the template's isolation, smoke test 2). The Pod Security admission refuses any pod that does not meet
+`restricted`, at creation, with a message that names the missing field:
+
+```hcl
+labels = {
+  "gateway-access"                             = "true"
+  "pod-security.kubernetes.io/enforce"         = "restricted"
+  "pod-security.kubernetes.io/enforce-version" = "latest"
+}
+```
+
+**From AWS role to Kubernetes rights:** three links, made in three places:
+
+```text
+CodeBuild role (deploy.tf) ──access entry──► group "helpdesk-deployers" ──RoleBinding──► Role "deployer" (namespace.tf)
+```
+
+```hcl
+subject {
+  api_group = "rbac.authorization.k8s.io"
+  kind      = "Group"
+  name      = local.deploy_k8s_group # "helpdesk-deployers", the access entry's group
+}
+```
+
+**The ConfigMap:** the keys are the environment variables `settings.py` reads; the Deployment (E) takes them all
+with `envFrom`. The database password is not here: it comes as a Secret (D2).
+
+```hcl
+data = {
+  DB_HOST                     = aws_db_instance.this.address
+  DB_PORT                     = tostring(aws_db_instance.this.port)
+  DB_NAME                     = aws_db_instance.this.db_name
+  PGSSLMODE                   = "require"
+  DJANGO_ALLOWED_HOSTS        = aws_cloudfront_distribution.frontend.domain_name
+  DJANGO_CSRF_TRUSTED_ORIGINS = "https://${aws_cloudfront_distribution.frontend.domain_name}"
+}
+```
+
+**Plan needs the cluster:** the `kubernetes` provider talks to the cluster during the plan, like the platform root.
+Offline only `validate` works, as before.
+
+### The code, with its comments
+
+`terraform/app/namespace.tf`
+
+```hcl
+# ==========================================================================================
+# The app's place in the cluster (phase D1): its namespace, who may deploy into it, and the values only
+# Terraform knows (the database's address, the CloudFront domain) as a ConfigMap.
+# Made here, on the "platform side" of the project. The deploy (CodeBuild, phase F) only fills the namespace:
+# it may not create namespaces, change who may do what, or read Secrets.
+# ==========================================================================================
+
+# ---------- The namespace ----------
+resource "kubernetes_namespace_v1" "app" {
+  metadata {
+    name = local.app_namespace # "helpdesk" (deploy.tf)
+
+    labels = {
+      # The platform's Gateway accepts routes only from namespaces with this label (template: gateway.tf).
+      "gateway-access" = "true"
+      # Pod Security Standards, "restricted": a pod that runs as root, may gain privileges or keeps Linux
+      # capabilities is refused at creation. The image already runs as user 10001; the manifests (phase E)
+      # add the rest (seccomp, no privilege escalation, no capabilities).
+      "pod-security.kubernetes.io/enforce" = "restricted"
+      # The rules of the cluster's own Kubernetes version.
+      "pod-security.kubernetes.io/enforce-version" = "latest"
+    }
+  }
+}
+
+# ---------- Who may deploy: the CodeBuild build's group (deploy.tf: the access entry) ----------
+locals {
+  # Everything kubectl apply (and its --prune) does with an object.
+  manage = ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # Only look: kubectl rollout status, kubectl logs of the migration Job.
+  read = ["get", "list", "watch"]
+}
+
+resource "kubernetes_role_v1" "deployer" {
+  metadata {
+    name      = "deployer"
+    namespace = kubernetes_namespace_v1.app.metadata[0].name
+  }
+
+  # The app's own objects (phase E): manage.
+  rule {
+    api_groups = ["apps"]
+    resources  = ["deployments"]
+    verbs      = local.manage
+  }
+
+  rule {
+    api_groups = [""] # "" = the core API group
+    resources  = ["services", "configmaps", "serviceaccounts"]
+    verbs      = local.manage
+  }
+
+  rule {
+    api_groups = ["batch"]
+    resources  = ["jobs"] # the database migration before each rollout
+    verbs      = local.manage
+  }
+
+  rule {
+    api_groups = ["policy"]
+    resources  = ["poddisruptionbudgets"]
+    verbs      = local.manage
+  }
+
+  rule {
+    api_groups = ["autoscaling"]
+    resources  = ["horizontalpodautoscalers"]
+    verbs      = local.manage
+  }
+
+  # A CRD of the Gateway API: this is why the built-in "edit" role (AmazonEKSEditPolicy) is not enough.
+  rule {
+    api_groups = ["gateway.networking.k8s.io"]
+    resources  = ["httproutes"]
+    verbs      = local.manage
+  }
+
+  # What the rollout made: only look.
+  rule {
+    api_groups = ["apps"]
+    resources  = ["replicasets"]
+    verbs      = local.read
+  }
+
+  rule {
+    api_groups = [""]
+    resources  = ["pods", "pods/log", "events"]
+    verbs      = local.read
+  }
+
+  # Not here, on purpose: secrets (External Secrets writes them, nobody else reads them), roles and
+  # rolebindings (the deploy cannot give itself more rights), namespaces (a Role cannot grant them anyway).
+}
+
+resource "kubernetes_role_binding_v1" "deployer" {
+  metadata {
+    name      = "deployer"
+    namespace = kubernetes_namespace_v1.app.metadata[0].name
+  }
+
+  role_ref {
+    api_group = "rbac.authorization.k8s.io"
+    kind      = "Role"
+    name      = kubernetes_role_v1.deployer.metadata[0].name
+  }
+
+  # The group the access entry puts the CodeBuild role in (deploy.tf). No user, no ServiceAccount.
+  subject {
+    api_group = "rbac.authorization.k8s.io"
+    kind      = "Group"
+    name      = local.deploy_k8s_group
+  }
+}
+
+# ---------- The values only Terraform knows ----------
+# The app reads its settings from environment variables (settings.py). These come from AWS resources of this
+# root, so Terraform writes them; the Deployment (phase E) reads the whole ConfigMap (envFrom). Not secret:
+# the passwords come from Secrets Manager through External Secrets (phase D2).
+resource "kubernetes_config_map_v1" "from_terraform" {
+  metadata {
+    name      = "from-terraform"
+    namespace = kubernetes_namespace_v1.app.metadata[0].name
+  }
+
+  data = {
+    # The database (database.tf). Private DNS name: resolves only inside the VPC.
+    DB_HOST = aws_db_instance.this.address
+    DB_PORT = tostring(aws_db_instance.this.port)
+    DB_NAME = aws_db_instance.this.db_name
+    # TLS to the database, required by RDS (rds.force_ssl): libpq reads PGSSLMODE (open point of phase C2).
+    # "require": encrypted; checking the server's certificate (verify-full) needs the RDS CA bundle in the image.
+    PGSSLMODE = "require"
+    # The browser's address is CloudFront's domain, and CloudFront passes the viewer's Host on (C3b: AllViewer):
+    # Django accepts only this host, and only this origin for the admin's CSRF check.
+    DJANGO_ALLOWED_HOSTS        = aws_cloudfront_distribution.frontend.domain_name
+    DJANGO_CSRF_TRUSTED_ORIGINS = "https://${aws_cloudfront_distribution.frontend.domain_name}"
+  }
+}
+```
+
+`terraform/app/providers.tf` (whole: the cluster login is new)
+
+```hcl
+provider "aws" {
+  region = var.region
+
+  # On every AWS resource of this root. Component tells the app's resources from the platform's:
+  # the cost reports and teardown.sh filter by these tags.
+  default_tags {
+    tags = {
+      Project   = var.project_name
+      Owner     = var.owner
+      ManagedBy = "terraform"
+      Component = "app"
+    }
+  }
+}
+
+# ==========================================================================================
+# How Terraform logs in to the cluster: exactly like terraform/platform/providers.tf.
+# Every request gets a fresh token from `aws eks get-token`, made from the CURRENT AWS identity (me, locally).
+# No stored token or kubeconfig file. The cluster comes from cluster.tf (data "aws_eks_cluster").
+# ==========================================================================================
+locals {
+  cluster_auth = {
+    host = data.aws_eks_cluster.this.endpoint
+    # Trust the API server's TLS certificate: the cluster's own CA, not the operating system's list.
+    cluster_ca_certificate = base64decode(data.aws_eks_cluster.this.certificate_authority[0].data)
+    exec = {
+      api_version = "client.authentication.k8s.io/v1beta1"
+      command     = "aws"
+      args        = ["eks", "get-token", "--cluster-name", var.cluster_name, "--region", var.region]
+    }
+  }
+}
+
+provider "kubernetes" {
+  host                   = local.cluster_auth.host
+  cluster_ca_certificate = local.cluster_auth.cluster_ca_certificate
+
+  exec {
+    api_version = local.cluster_auth.exec.api_version
+    command     = local.cluster_auth.exec.command
+    args        = local.cluster_auth.exec.args
+  }
+}
+
+# helm provider 3.x: `kubernetes` is an attribute (an object), not a block
+provider "helm" {
+  kubernetes = local.cluster_auth
+}
+```
+
+`terraform/app/versions.tf` (whole: `kubernetes` and `helm` are new)
+
+```hcl
+terraform {
+  required_version = "~> 1.16"
+
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 6.0" # the same major version as the other roots
+    }
+    random = {
+      source  = "hashicorp/random"
+      version = "~> 3.7" # 3.7+: ephemeral random_password, never written to the state (secrets.tf)
+    }
+    kubernetes = {
+      source  = "hashicorp/kubernetes"
+      version = "~> 3.0" # the same major version as terraform/platform: the namespace, RBAC, ConfigMap (cluster.tf)
+    }
+    helm = {
+      source  = "hashicorp/helm"
+      version = "~> 3.0" # the same major version as terraform/platform: External Secrets (phase D2)
+    }
+  }
+
+  # Partial configuration, like infra and platform: the bucket comes from backend.hcl.
+  # The same bucket, its own key: the app's state is a separate file, destroyed and rebuilt on its own.
+  backend "s3" {
+    key          = "app/terraform.tfstate"
+    use_lockfile = true # a lock file next to the state in S3: two applies cannot run at the same time
+    encrypt      = true
+  }
+}
+```
