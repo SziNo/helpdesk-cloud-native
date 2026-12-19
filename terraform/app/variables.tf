@@ -94,3 +94,14 @@ variable "kubectl_version" {
     error_message = "kubectl_version must look like v1.35.0."
   }
 }
+
+# ---------- External Secrets (phase D2) ----------
+variable "external_secrets_chart_version" {
+  description = "Version of the external-secrets Helm chart (charts.external-secrets.io), e.g. 1.2.0."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[0-9]+\\.[0-9]+\\.[0-9]+$", var.external_secrets_chart_version))
+    error_message = "external_secrets_chart_version must be an exact version like 1.2.0 (no range, no v)."
+  }
+}

@@ -1,0 +1,9 @@
+# Every value comes from Terraform (terraform/app/external-secrets.tf). Empty here on purpose: the templates use
+# `required`, so a missing value fails the install with a clear message instead of an ExternalSecret that never syncs.
+region: ""
+# The database password's secret: made and rotated by RDS (database.tf), its name is rds!db-<id>, so the ARN
+dbSecretArn: ""
+# The app's own secret (secrets.tf): helpdesk/app
+appSecretName: ""
+# How often External Secrets reads Secrets Manager again (a rotated value reaches the Kubernetes Secret)
+refreshInterval: ""

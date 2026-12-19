@@ -22,6 +22,7 @@ The platform's questions (the cluster, Karpenter, the Gateway, Argo CD...) are i
 10. [Phase C5b: the backend deploy through CodeBuild](#10-phase-c5b-the-backend-deploy-through-codebuild)
 11. [Phase C6: the lifecycle scripts learn the app root](#11-phase-c6-the-lifecycle-scripts-learn-the-app-root)
 12. [Phase D1: the app's place in the cluster](#12-phase-d1-the-apps-place-in-the-cluster)
+13. [Phase D2: External Secrets](#13-phase-d2-external-secrets)
 
 ---
 
@@ -488,5 +489,57 @@ as the Host, still pass?
 
 The app's `HealthCheckMiddleware` is the first middleware: it answers `/healthz` and `/readyz` before Django's host
 check runs. Every other request must carry the CloudFront domain as its Host.
+
+</details>
+
+## 13. Phase D2: External Secrets
+
+Notes: "Phase D2: External Secrets (the secrets reach the namespace)"
+
+**13.1** External Secrets reads Secrets Manager. With what credentials, and where are they stored?
+
+<details><summary>Answer</summary>
+
+With the controller's Pod Identity role (C5a): EKS gives its pods temporary credentials because their ServiceAccount
+(`external-secrets` in `external-secrets`) is in the association. Nothing is stored: the SecretStore has no `auth`
+block, so ESO uses the controller's own credentials, and the role may read exactly two secret ARNs.
+
+</details>
+
+**13.2** Why a namespaced `SecretStore` and not a `ClusterSecretStore`?
+
+<details><summary>Answer</summary>
+
+A `ClusterSecretStore` can be used from every namespace: any ExternalSecret anywhere could read the two secrets
+through the controller's role. The namespaced `SecretStore` works only for ExternalSecrets in `helpdesk`.
+
+</details>
+
+**13.3** Why are the SecretStore and the ExternalSecrets in a local Helm chart, not `kubernetes_manifest` resources?
+
+<details><summary>Answer</summary>
+
+They are objects of CRDs that the External Secrets chart installs in the same apply. `kubernetes_manifest` checks the
+CRD at plan time, before the chart has run, and fails. A local chart is not checked at plan time. The same reason the
+template's Karpenter NodePool and Gateway are local charts.
+
+</details>
+
+**13.4** RDS rotates the database password. When does a running backend pod get the new one?
+
+<details><summary>Answer</summary>
+
+ESO updates the Kubernetes Secret within an hour (`refreshInterval: 1h`), but a pod reads its environment variables
+only when it starts: it keeps the old password until it is restarted. Phase E decides how the restart happens. A lab
+session is far shorter than the 7-day rotation, so it does not hit us yet.
+
+</details>
+
+**13.5** Why does the operator wait for its pods (`wait = true`) before our chart is installed?
+
+<details><summary>Answer</summary>
+
+The operator has a validating webhook: every SecretStore and ExternalSecret is sent to it at creation. If our chart
+came while the webhook's pod was still starting, the API server could not reach it and would refuse the objects.
 
 </details>
