@@ -66,7 +66,7 @@ Built **offline first** (phases B-G: code, checked by CI and local tools, no AWS
 - [x] **B. Configuration and the image pipeline:** the tfvars of the platform roots (`helpdesk`, 2 zones, 1 NAT,
       observability on, GitOps off), the cost estimate, the repository variables, the caller workflow that pushes
       the backend image to ECR
-- [ ] **C. The project's AWS parts** (`terraform/app`): RDS, the frontend bucket, CloudFront with its function and
+- [x] **C. The project's AWS parts** (`terraform/app`): RDS, the frontend bucket, CloudFront with its function and
       the VPC origin to the internal Gateway, the secrets (never in the Terraform state), the deploy roles; the lifecycle scripts
       and the CI learn the new root
 - [ ] **D. Secrets in the cluster:** the External Secrets Operator with a Pod Identity role that may read only this
@@ -153,14 +153,15 @@ Filled in phase by phase. The platform part is the template's, step by step in i
 [README](https://github.com/SziNo/eks-platform-template#step-by-step-on-your-aws-account):
 
 The settings are in a git-ignored `terraform.tfvars` per root (copy the `.example`): `helpdesk`, 2 zones, 1 NAT
-gateway, observability on, GitOps off, one ECR repository (`backend`). Every value and why:
+gateway, observability on, GitOps off, one ECR repository (`backend`), the Gateway internal; and one more root,
+`terraform/app` (the database, the bucket, CloudFront, the secrets, the roles, the deploy build). Every value and why:
 [project-notes, "Phase B"](docs/project-notes.md#phase-b-the-platforms-settings-and-the-image-pipeline).
 
 ```bash
 ./scripts/cost-estimate.sh --app-nodes 1   # what it costs per hour: 0.384 USD/h with the database and the secrets (phase C4)
-./scripts/apply-all.sh                     # the platform (and, from phase C, the app root)
-./scripts/smoke-test.sh                    # the platform works
-./scripts/teardown.sh                      # everything down
+./scripts/apply-all.sh                     # bootstrap -> infra -> platform -> app (~60-70 minutes)
+./scripts/smoke-test.sh                    # the platform works (the internal Gateway is tested from a pod)
+./scripts/teardown.sh                      # the app first, then everything else (~45-55 minutes)
 ```
 
 ## CI/CD

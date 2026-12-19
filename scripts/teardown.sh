@@ -4,6 +4,9 @@
 # The order matters: what a controller created must be deleted while that controller still runs.
 #
 #   1. GitHub CI off (CI_AWS_ENABLED=false, secrets deleted)
+#  1b. terraform destroy app           -> (if the project's root has a state) the project's AWS parts FIRST, while
+#                                          what they read still exists: the cluster, the Gateway's NLB (the VPC
+#                                          origin), the VPC (RDS). The reverse of the build order. ~20-30 minutes
 #   2. Argo CD applications deleted     -> (if GitOps is on) Argo CD deletes what it deployed, and cannot recreate it
 #      project namespaces deleted       -> PVCs (EBS CSI deletes the volumes), LoadBalancer Services
 #                                          and routes (the LB controller deletes the load balancers)
@@ -16,9 +19,11 @@
 #   7. terraform destroy infra
 #   8. bootstrap: prevent_destroy switched off by a temporary override file, then destroy (bucket emptied)
 #   9. local: kubeconfig entry removed, backend_override.tf copied back (local mode again, backend.hcl stays)
+#      (infra, platform, and app if it has one)
 #  10. report: what still costs money (instances, volumes, NAT gateways, Elastic IPs, load balancers)
 #
-# ONE confirmation at the start (type the project name), then it runs on its own (~20-25 minutes).
+# ONE confirmation at the start (type the project name), then it runs on its own (~20-25 minutes; with the
+# app root ~45-55: CloudFront with a VPC origin and RDS are slow to delete).
 # Safe to run again after a failure: every step skips what is already gone.
 #
 # Usage:  ./scripts/teardown.sh
@@ -74,6 +79,34 @@ fi
 
 cluster_exists=false
 aws eks describe-cluster --name "$cluster" --region "$region" > /dev/null 2>&1 && cluster_exists=true
+
+# The state bucket: every destroy below needs it (the app root's state too). Looked up once, here.
+bucket_exists=false
+if [ -f "$TF_DIR/infra/backend.hcl" ]; then
+  bucket=$(tfvar "$TF_DIR/infra/backend.hcl" bucket)
+  aws s3api head-bucket --bucket "$bucket" > /dev/null 2>&1 && bucket_exists=true
+fi
+
+# ---------- 1b. app: the project's own AWS parts, before anything they read is deleted ----------
+# The app root READS the cluster, the Gateway's NLB and the VPC (data sources), and builds on them: RDS in the
+# private subnets, a CloudFront VPC origin on the NLB, an ingress rule on the cluster security group, an access
+# entry and a Pod Identity association in the cluster. So it goes first:
+#   - its data sources must still find the cluster and the NLB, or its destroy cannot even plan;
+#   - RDS and the CloudFront VPC origin's network interfaces would block the VPC delete (step 7);
+#   - a VPC origin pointing at a deleted NLB is a CloudFront error we never want to debug.
+app_has_state=false
+if [ -f "$TF_DIR/app/backend.hcl" ] && [ "$bucket_exists" = true ]; then
+  tf app init -input=false -reconfigure -backend-config=backend.hcl > /dev/null
+  [ -n "$(tf app state list 2> /dev/null)" ] && app_has_state=true
+fi
+if [ "$app_has_state" = true ]; then
+  [ "$cluster_exists" = true ] \
+    || fail "terraform/app still has resources, but the cluster is gone: its data sources cannot plan a destroy. Notes: phase C6, \"When the app root cannot be destroyed\""
+  log "1b. terraform destroy: app (RDS, CloudFront and its VPC origin, secrets, roles: ~20-30 minutes)"
+  tf app destroy -input=false -auto-approve
+else
+  log "1b. app: no state (or no app root), skipped"
+fi
 
 if [ "$cluster_exists" = true ]; then
   aws eks update-kubeconfig --name "$cluster" --region "$region" --alias "$cluster" > /dev/null
@@ -148,12 +181,6 @@ for _ in $(seq 1 40); do # up to 10 minutes
 done
 
 # ---------- 5. platform ----------
-bucket_exists=false
-if [ -f "$TF_DIR/infra/backend.hcl" ]; then
-  bucket=$(tfvar "$TF_DIR/infra/backend.hcl" bucket)
-  aws s3api head-bucket --bucket "$bucket" > /dev/null 2>&1 && bucket_exists=true
-fi
-
 if [ "$cluster_exists" = true ] && [ "$bucket_exists" = true ]; then
   log "5. terraform destroy: platform"
   tf platform init -input=false -reconfigure -backend-config=backend.hcl > /dev/null
@@ -237,10 +264,11 @@ kubectl config delete-context "$cluster" > /dev/null 2>&1 || true
 kubectl config delete-cluster "$cluster_arn" > /dev/null 2>&1 || true
 kubectl config delete-user "$cluster_arn" > /dev/null 2>&1 || true
 info "kubeconfig entries of $cluster removed"
-for root in infra platform; do
+for root in infra platform app; do
+  [ -f "$TF_DIR/$root/backend_override.tf.example" ] || continue # app: only in a project repository
   cp "$TF_DIR/$root/backend_override.tf.example" "$TF_DIR/$root/backend_override.tf"
 done
-info "backend_override.tf copied back in infra and platform: local mode (plans only)."
+info "backend_override.tf copied back (infra, platform, app if it exists): local mode (plans only)."
 info "backend.hcl stays: the bucket name is deterministic, the next apply-all.sh creates the same bucket."
 info "Before a local plan: terraform init -reconfigure (in terraform/infra or terraform/platform)."
 
@@ -267,6 +295,11 @@ report "Elastic IPs" "$(aws ec2 describe-addresses --region "$region" --filters 
   --query 'Addresses[].AllocationId' --output text)"
 report "load balancers" "$(lbc_load_balancers)"
 report "EKS cluster" "$(aws eks list-clusters --region "$region" --query "clusters[?@=='$cluster']" --output text)"
+# The app root's slow and expensive parts, by their names (terraform/app: <project>-db, "<project>: ..." comment)
+report "RDS instances" "$(aws rds describe-db-instances --region "$region" \
+  --query "DBInstances[?starts_with(DBInstanceIdentifier, '$project-')].DBInstanceIdentifier" --output text)"
+report "CloudFront distributions" "$(aws cloudfront list-distributions \
+  --query "DistributionList.Items[?starts_with(Comment, '$project:')].Id" --output text)"
 [ "$leftovers" = 0 ] && info "nothing that costs money"
 
 # The cost guardian's own resources (Component=cost-guardian) are left out: they stay on purpose
