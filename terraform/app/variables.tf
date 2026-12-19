@@ -61,3 +61,14 @@ variable "db_allocated_storage_gb" {
     error_message = "db_allocated_storage_gb must be 20-100 (a lab: more only costs money)."
   }
 }
+
+# ---------- The app's secrets ----------
+variable "app_secret_version" {
+  description = "Version of the app's secret values (secrets.tf): raise it by one to generate new values."
+  type        = number
+
+  validation {
+    condition     = var.app_secret_version >= 1 && floor(var.app_secret_version) == var.app_secret_version
+    error_message = "app_secret_version must be a whole number, 1 or more."
+  }
+}

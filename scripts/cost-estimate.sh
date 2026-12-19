@@ -36,7 +36,7 @@ NODE_DISK_GB=24             # Bottlerocket: ~4 GB OS + 20 GB data volume per nod
 HOURS_PER_MONTH=730
 PRICE_DB_MICRO_HOUR=0.018  # list price: RDS PostgreSQL db.t4g.micro, Single-AZ
 PRICE_DB_GP3_GB_MONTH=0.127 # list price: RDS gp3 storage (backups up to the database's size are free)
-PRICE_SECRET_MONTH=0.40     # list price: one Secrets Manager secret (the database password)
+PRICE_SECRET_MONTH=0.40     # list price: one Secrets Manager secret (2: the database password, the app's secrets)
 BUILD_NAT_GB="4-9"          # images pulled through the NAT per build (live test 2: 9.1 GB, with node replacements)
 
 INFRA_VARS="$TF_DIR/infra/terraform.tfvars"
@@ -100,8 +100,8 @@ BEGIN {
     line(label, stack * (spot + disk * gb_hour))
   }
   if (vol > 0) line(sprintf("observability volumes: %d GB gp3", vol), vol * gb_hour)
-  if (db_class != "") line(sprintf("database: RDS %s, %d GB gp3, its secret", db_class, db_gb), \
-    dbh + db_gb * dbgp3 / month + secret / month)
+  if (db_class != "") line(sprintf("database: RDS %s, %d GB gp3, 2 secrets", db_class, db_gb), \
+    dbh + db_gb * dbgp3 / month + 2 * secret / month)
   if (apps > 0) line(sprintf("your apps: %d spot node(s) (--app-nodes)", apps), apps * (spot + disk * gb_hour))
   printf "    %-52s %6.3f USD/h\n", "TOTAL while it runs", total
   printf "    %-52s %6.2f USD\n", "left running for a day", total * 24
