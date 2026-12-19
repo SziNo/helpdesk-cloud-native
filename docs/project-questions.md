@@ -18,6 +18,7 @@ The platform's questions (the cluster, Karpenter, the Gateway, Argo CD...) are i
 6. [Phase C3a: the frontend (S3 + CloudFront)](#6-phase-c3a-the-frontend-s3--cloudfront)
 7. [Phase C3b: the API through a VPC origin](#7-phase-c3b-the-api-through-a-vpc-origin)
 8. [Phase C4: the app's secrets (write-only)](#8-phase-c4-the-apps-secrets-write-only)
+9. [Phase C5a: the roles (frontend upload, External Secrets)](#9-phase-c5a-the-roles-frontend-upload-external-secrets)
 
 ---
 
@@ -286,5 +287,51 @@ production the recovery window is a safety net and stays on.
 
 RDS generates, keeps and rotates it (`manage_master_user_password`, phase C2) in its own secret. Copying it here would
 make a second copy that goes stale at the first rotation. External Secrets reads both secrets.
+
+</details>
+
+## 9. Phase C5a: the roles (frontend upload, External Secrets)
+
+Notes: "Phase C5a: the roles (frontend upload, External Secrets)"
+
+**9.1** Why can a GitHub-hosted runner not run `kubectl apply` against this cluster, and what does the project do
+instead?
+
+<details><summary>Answer</summary>
+
+The EKS API accepts only my IP address (`public_access_cidrs`), and a GitHub-hosted runner gets a random address
+every run: the connection times out. The project keeps the API closed: GitHub Actions (OIDC, after approval) starts
+a CodeBuild build that runs inside the VPC and reaches the API through the private endpoint (phase C5b).
+
+</details>
+
+**9.2** The deploy roles trust `<repo>:environment:production`, not `<repo>:ref:refs/heads/main`. Why?
+
+<details><summary>Answer</summary>
+
+When a job uses a GitHub environment, the token's `sub` ends in `:environment:<name>`, not in the branch. The
+`production` environment allows only `main` and needs my approval, so the role can be assumed only by an approved job
+from `main`. With `:ref:refs/heads/main` any job on `main` could deploy, without an approval.
+
+</details>
+
+**9.3** Why is `s3:ListBucket` given on the bucket's ARN, but `s3:PutObject` on `<bucket ARN>/*`?
+
+<details><summary>Answer</summary>
+
+Listing is an action on the bucket itself, writing and deleting act on the objects in it. IAM matches the action
+against the resource: `ListBucket` on `.../*` or `PutObject` on the bare bucket ARN never matches, and the request is
+denied without any hint in the policy.
+
+</details>
+
+**9.4** The External Secrets role's association names a namespace and a ServiceAccount that do not exist yet. Is that
+a problem, and what happens if phase D installs External Secrets under other names?
+
+<details><summary>Answer</summary>
+
+Not a problem: the association is only a mapping (cluster + namespace + ServiceAccount → role), checked when a pod
+starts. With other names nothing matches: the pods start without AWS credentials, and every ExternalSecret fails
+with an authentication error. So D must use exactly `external-secrets` / `external-secrets`.
 
 </details>

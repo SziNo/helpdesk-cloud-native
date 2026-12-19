@@ -38,17 +38,17 @@ template's live tests: one session pays for the cluster once, and the problems s
 real deployment meets them. _Alternative:_ a live run after every phase: more sessions, the cluster paid many times,
 and the parts never tested together until the end.
 
-| Phase | What                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | Done when                                                                             |
-| ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------- |
-| A     | the application, the local stack, the repository settings, the app's CI                                                                                                                                                                                                                                                                                                                                                                                                        | 6 required checks green, 127 + 32 tests in CI                                         |
-| B     | B1 the tfvars of bootstrap, infra, platform · B2 `cost-estimate.sh` · B3 `github-setup.sh` again (variables) · B4 the caller workflow `app-backend.yml` → `ecr-push.yml`                                                                                                                                                                                                                                                                                                       | the workflow passes `workflow-lint`; the estimate is known                            |
-| C     | `terraform/app`: C1 the root (state key, providers, reads the platform's VPC, subnets, cluster) · C2 RDS · C3 the bucket + CloudFront + function (C3a), the API through a VPC origin to the internal Gateway (C3b; first planned: a secret origin header) · C4 the secrets (Secrets Manager, write-only: not in the state) · C5 the IAM roles (deploy, frontend upload, the ESO's Pod Identity) · C6 `apply-all.sh`, `teardown.sh`, `cost-estimate.sh`, the CI `validate` loop | `terraform validate` in CI; the teardown order written down                           |
-| D     | D1 the External Secrets Operator (Helm, in `terraform/app`) · D2 the `SecretStore` and the `ExternalSecret`                                                                                                                                                                                                                                                                                                                                                                    | rendered and validated without a cluster                                              |
-| E     | `k8s/apps/helpdesk/` with Kustomize: namespace label, ConfigMap, ServiceAccount, migration Job, Deployment (probes, requests, security context), Service, HTTPRoute (path match; the header match was dropped in C3b), PodDisruptionBudget, HPA                                                                                                                                                                                                                                | `kubectl kustomize` + a schema check in CI (a new required check)                     |
-| F     | `deploy.yml`: F1 backend (image tag = commit SHA, migration Job, rollout, wait) · F2 frontend (build, S3 upload in the right order, invalidation) · F3 the `production` approval                                                                                                                                                                                                                                                                                               | `workflow-lint` green; the steps dry-run where possible                               |
-| G     | a Grafana dashboard from the app's logs (LogQL: requests, status codes, latency, errors), as a ConfigMap                                                                                                                                                                                                                                                                                                                                                                       | the JSON loads in a local Grafana or is checked by its schema                         |
-| H     | live: H1 platform + app root · H2 the image push · H3 deploy · H4 the app in the browser, the admin · H5 the bypass test, the logs, the dashboard · H6 teardown · H7 the bill                                                                                                                                                                                                                                                                                                  | everything works from the browser; nothing left after the teardown; the cost per hour |
-| I     | the findings here, the README final, the project in the template's table                                                                                                                                                                                                                                                                                                                                                                                                       | merged                                                                                |
+| Phase | What                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | Done when                                                                             |
+| ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| A     | the application, the local stack, the repository settings, the app's CI                                                                                                                                                                                                                                                                                                                                                                                                                                                               | 6 required checks green, 127 + 32 tests in CI                                         |
+| B     | B1 the tfvars of bootstrap, infra, platform · B2 `cost-estimate.sh` · B3 `github-setup.sh` again (variables) · B4 the caller workflow `app-backend.yml` → `ecr-push.yml`                                                                                                                                                                                                                                                                                                                                                              | the workflow passes `workflow-lint`; the estimate is known                            |
+| C     | `terraform/app`: C1 the root (state key, providers, reads the platform's VPC, subnets, cluster) · C2 RDS · C3 the bucket + CloudFront + function (C3a), the API through a VPC origin to the internal Gateway (C3b; first planned: a secret origin header) · C4 the secrets (Secrets Manager, write-only: not in the state) · C5 the IAM roles: C5a the frontend upload and the ESO's Pod Identity, C5b the backend deploy through CodeBuild in the VPC · C6 `apply-all.sh`, `teardown.sh`, `cost-estimate.sh`, the CI `validate` loop | `terraform validate` in CI; the teardown order written down                           |
+| D     | D1 the External Secrets Operator (Helm, in `terraform/app`) · D2 the `SecretStore` and the `ExternalSecret`                                                                                                                                                                                                                                                                                                                                                                                                                           | rendered and validated without a cluster                                              |
+| E     | `k8s/apps/helpdesk/` with Kustomize: namespace label, ConfigMap, ServiceAccount, migration Job, Deployment (probes, requests, security context), Service, HTTPRoute (path match; the header match was dropped in C3b), PodDisruptionBudget, HPA                                                                                                                                                                                                                                                                                       | `kubectl kustomize` + a schema check in CI (a new required check)                     |
+| F     | `deploy.yml`: F1 backend (image tag = commit SHA, migration Job, rollout, wait) · F2 frontend (build, S3 upload in the right order, invalidation) · F3 the `production` approval                                                                                                                                                                                                                                                                                                                                                      | `workflow-lint` green; the steps dry-run where possible                               |
+| G     | a Grafana dashboard from the app's logs (LogQL: requests, status codes, latency, errors), as a ConfigMap                                                                                                                                                                                                                                                                                                                                                                                                                              | the JSON loads in a local Grafana or is checked by its schema                         |
+| H     | live: H1 platform + app root · H2 the image push · H3 deploy · H4 the app in the browser, the admin · H5 the bypass test, the logs, the dashboard · H6 teardown · H7 the bill                                                                                                                                                                                                                                                                                                                                                         | everything works from the browser; nothing left after the teardown; the cost per hour |
+| I     | the findings here, the README final, the project in the template's table                                                                                                                                                                                                                                                                                                                                                                                                                                                              | merged                                                                                |
 
 ## Starting point
 
@@ -66,7 +66,7 @@ and the parts never tested together until the end.
 
 | Decision                | Chosen                                                                                                                                                                                                       | Rejected                                                                                                                                                                       |
 | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Deployment model        | **push**: GitHub Actions builds, migrates and applies the manifests (`enable_gitops = false`)                                                                                                                | GitOps with Argo CD: the template supports it, the next project uses it; two projects, two models to compare (template guide ci-cd 04)                                         |
+| Deployment model        | **push**: GitHub Actions builds, migrates and applies the manifests (`enable_gitops = false`). **Refined in C5:** the apply runs in a CodeBuild build inside the VPC (see C5a)                               | GitOps with Argo CD: the template supports it, the next project uses it; two projects, two models to compare (template guide ci-cd 04)                                         |
 | Observability           | on (`enable_observability = true`): the app's JSON logs in Loki and Grafana                                                                                                                                  | off: no place to look when something breaks after a deployment                                                                                                                 |
 | Database                | **Amazon RDS for PostgreSQL 18**, single-AZ `db.t4g.micro`, private subnets, the password managed by RDS in Secrets Manager                                                                                  | PostgreSQL in the cluster (StatefulSet + EBS): cheaper, but backups, upgrades and failover become our work; the app was written for RDS                                        |
 | Secrets in the cluster  | **External Secrets Operator**: Secrets Manager → a Kubernetes Secret, with a Pod Identity role that may read only this project's secrets                                                                     | Terraform writes the Kubernetes Secret: simpler, but the password would be in the Terraform state; the app reading Secrets Manager itself: a code change                       |
@@ -1743,4 +1743,246 @@ output "app_secret_name" {
 # ---------- The app's secrets ----------
 # Raise by one to generate new values (secrets.tf); 1 for the first build
 app_secret_version = 1
+```
+
+## Phase C5a: the roles (frontend upload, External Secrets)
+
+### A problem found first: GitHub Actions cannot reach the cluster
+
+The plan was a push deployment: a GitHub Actions job runs `kubectl apply`. But the template locks the EKS API to
+my own IP address (`public_access_cidrs`), and a GitHub-hosted runner gets a random address every time: the job
+would time out (`dial tcp ...: i/o timeout`). The template's own CI/CD guide (`ci-cd/04-push-vs-gitops.md`) says the
+same, and the template's platform root is applied from the laptop for this reason.
+
+| Option                                | Why (not)                                                                                                                                                                                             |
+| ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **CodeBuild inside the VPC** (chosen) | GitHub Actions (OIDC, after my approval) starts a build; the build runs in the private subnets and reaches the API through the **private** endpoint (it is on). The API stays closed; cents per build |
+| Deploy from the laptop                | simple, but then "CI/CD" ends at the image: the deployment is a manual step                                                                                                                           |
+| Open the endpoint (`0.0.0.0/0`)       | every request still needs IAM, but the Kubernetes API is on the internet: every future API server bug is reachable                                                                                    |
+| The runner's IP per job               | an endpoint update takes minutes, twice per deploy; a failed job leaves the IP in; the role would need `eks:UpdateClusterConfig`                                                                      |
+| A self-hosted runner in the VPC       | a public repository: a pull request from a fork could run its own workflow on it                                                                                                                      |
+| GitOps (Argo CD)                      | works without any of this, but it is the next project's subject                                                                                                                                       |
+
+So C5 has two parts: **C5a** (here) the roles that need no cluster access; **C5b** the CodeBuild project, its role
+and its access to the `helpdesk` namespace. The frontend needs no cluster at all: its job uploads to S3 from GitHub
+Actions directly.
+
+### What was added
+
+| File                       | What                                                                                                      |
+| -------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `iam.tf`                   | the GitHub OIDC provider looked up; the deploy trust policy; the frontend role; the External Secrets role |
+| `variables.tf`             | `github_oidc_subject_prefix`, `github_environment`: the same values as in `terraform/infra`               |
+| `outputs.tf`               | `github_frontend_role_arn`, `external_secrets_role_arn`                                                   |
+| `terraform.tfvars.example` | the two GitHub values                                                                                     |
+
+| Decision                         | Chosen                                                                                                       | Rejected                                                                                          |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------- |
+| The deploy roles' trust          | `sub` = `<repo>:environment:production`: only main, only after my approval                                   | `:ref:refs/heads/main`: no approval; any job on main could deploy                                 |
+| The GitHub OIDC provider         | looked up (`data`): infra created it                                                                         | created here too: one per account, the second create fails                                        |
+| Frontend rights                  | `ListBucket` on the bucket; `PutObject`, `DeleteObject` on its objects; the invalidation on one distribution | `s3:*` or `AmazonS3FullAccess`: every bucket of the account                                       |
+| External Secrets                 | one Pod Identity role for the controller: `GetSecretValue` on exactly two secret ARNs                        | `secretsmanager:*` on `*`: every secret of the account, the template's too                        |
+| The External Secrets role's code | the template's shared `pod-identity-role` module                                                             | the trust, role, policy and association written again: four resources the template already tested |
+| Inline or managed policy         | inline (`aws_iam_role_policy`) for the frontend role, like the template's `ecr-push`                         | a managed policy: a separate object for a policy only one role uses                               |
+
+### How it works
+
+**The deploy trust:** a GitHub token is accepted only if both claims match. With a GitHub environment the `sub`
+ends in `:environment:<name>`, not in the branch; the environment itself allows only `main` and needs a reviewer:
+
+```hcl
+condition {
+  test     = "StringEquals"
+  variable = "token.actions.githubusercontent.com:sub"
+  values   = ["${var.github_oidc_subject_prefix}:environment:${var.github_environment}"]
+}
+```
+
+**Bucket actions and object actions:** `s3:ListBucket` is an action on the **bucket** (its ARN alone); `PutObject`
+and `DeleteObject` act on **objects** (`<bucket ARN>/*`). The same ARN for both would silently allow only one half:
+
+```hcl
+statement {
+  actions   = ["s3:ListBucket"]
+  resources = [aws_s3_bucket.frontend.arn]
+}
+statement {
+  actions   = ["s3:PutObject", "s3:DeleteObject"]
+  resources = ["${aws_s3_bucket.frontend.arn}/*"]
+}
+```
+
+**External Secrets:** the association is only a mapping (cluster + namespace + ServiceAccount → role); it can exist
+before the ServiceAccount does. Phase D must install External Secrets with exactly these names, otherwise its pods
+get no credentials at all:
+
+```hcl
+association = {
+  cluster_name    = var.cluster_name
+  namespace       = local.external_secrets_namespace       # "external-secrets"
+  service_account = local.external_secrets_service_account # "external-secrets"
+}
+```
+
+### The code, with its comments
+
+`terraform/app/iam.tf`
+
+```hcl
+# ==========================================================================================
+# Who may do what for the app: the IAM roles of phase C5a.
+#   - GitHub Actions, frontend: upload the built files to the bucket and refresh CloudFront's cache.
+#   - External Secrets (Pod Identity): read the app's two secrets, nothing else.
+# Phase C5b adds the backend deploy (a CodeBuild project inside the VPC, started from GitHub Actions).
+# ==========================================================================================
+
+# ---------- GitHub Actions: who may assume the deploy roles ----------
+# The GitHub OIDC provider: one per AWS account, created by terraform/infra. Here it is only looked up.
+data "aws_iam_openid_connect_provider" "github" {
+  url = "https://token.actions.githubusercontent.com"
+}
+
+# The trust policy of every deploy role: a GitHub token, for THIS repository, from a job that runs in the
+# production environment. That environment only allows main and needs my approval (github-setup.sh).
+data "aws_iam_policy_document" "github_deploy_trust" {
+  statement {
+    # An outside identity (GitHub) with a token, not an AWS user or service.
+    actions = ["sts:AssumeRoleWithWebIdentity"]
+
+    principals {
+      type        = "Federated"
+      identifiers = [data.aws_iam_openid_connect_provider.github.arn]
+    }
+
+    # The token is meant for AWS STS.
+    condition {
+      test     = "StringEquals"
+      variable = "token.actions.githubusercontent.com:aud"
+      values   = ["sts.amazonaws.com"]
+    }
+
+    # Which repository and which situation. With a GitHub environment, `sub` ends in :environment:<name>.
+    # Without this condition, ANY repository on GitHub could assume the role.
+    condition {
+      test     = "StringEquals"
+      variable = "token.actions.githubusercontent.com:sub"
+      values   = ["${var.github_oidc_subject_prefix}:environment:${var.github_environment}"]
+    }
+  }
+}
+
+# ---------- GitHub Actions: the frontend upload ----------
+resource "aws_iam_role" "github_frontend" {
+  name               = "${var.project_name}-gha-frontend"
+  assume_role_policy = data.aws_iam_policy_document.github_deploy_trust.json
+}
+
+data "aws_iam_policy_document" "github_frontend" {
+  # aws s3 sync lists the bucket to see what is already there (and what to delete with --delete).
+  statement {
+    sid       = "ListTheBucket"
+    actions   = ["s3:ListBucket"]
+    resources = [aws_s3_bucket.frontend.arn] # the bucket itself: listing is a bucket action
+  }
+
+  # Upload and delete files: only in this bucket.
+  statement {
+    sid       = "WriteTheFiles"
+    actions   = ["s3:PutObject", "s3:DeleteObject"]
+    resources = ["${aws_s3_bucket.frontend.arn}/*"] # the objects in it: /* after the bucket's ARN
+  }
+
+  # After an upload: tell CloudFront to drop its cached index.html (and wait until it did).
+  statement {
+    sid       = "RefreshTheCache"
+    actions   = ["cloudfront:CreateInvalidation", "cloudfront:GetInvalidation"]
+    resources = [aws_cloudfront_distribution.frontend.arn]
+  }
+}
+
+# An inline policy: it belongs to this one role and is deleted with it (like the template's ecr-push).
+resource "aws_iam_role_policy" "github_frontend" {
+  name   = "frontend-deploy"
+  role   = aws_iam_role.github_frontend.id
+  policy = data.aws_iam_policy_document.github_frontend.json
+}
+
+# ---------- External Secrets: read the app's secrets (Pod Identity) ----------
+locals {
+  # Where External Secrets will run: phase D installs it with exactly these names.
+  # The association below gives the role to this ServiceAccount in this namespace.
+  external_secrets_namespace       = "external-secrets"
+  external_secrets_service_account = "external-secrets"
+}
+
+data "aws_iam_policy_document" "external_secrets" {
+  # Read two secrets: the app's own (C4) and the database password RDS keeps (C2). Nothing else.
+  statement {
+    sid     = "ReadTheAppSecrets"
+    actions = ["secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"]
+    resources = [
+      aws_secretsmanager_secret.app.arn,
+      aws_db_instance.this.master_user_secret[0].secret_arn,
+    ]
+  }
+}
+
+# The template's shared module (terraform/modules/pod-identity-role): the generic Pod Identity trust,
+# the role, the policy and the association, the same way the platform's controllers get theirs.
+module "external_secrets_role" {
+  source = "../modules/pod-identity-role"
+
+  name = "${var.project_name}-external-secrets"
+
+  permissions = {
+    policies = {
+      read-secrets = data.aws_iam_policy_document.external_secrets.json
+    }
+  }
+
+  association = {
+    cluster_name    = var.cluster_name
+    namespace       = local.external_secrets_namespace
+    service_account = local.external_secrets_service_account
+  }
+}
+```
+
+`terraform/app/variables.tf` (C5a part)
+
+```hcl
+# ---------- GitHub Actions (the deploy roles) ----------
+variable "github_oidc_subject_prefix" {
+  description = "The start of the `sub` claim of this repository's GitHub tokens: the same as in terraform/infra/."
+  type        = string
+}
+
+variable "github_environment" {
+  description = "The GitHub environment of the deploy jobs: the same as in terraform/infra/ (production)."
+  type        = string
+}
+```
+
+`terraform/app/outputs.tf` (C5a part)
+
+```hcl
+# ---------- The roles: what the deploy workflow needs (phase F) ----------
+output "github_frontend_role_arn" {
+  description = "The role the frontend deploy job assumes (GitHub OIDC, environment production)."
+  value       = aws_iam_role.github_frontend.arn
+}
+
+output "external_secrets_role_arn" {
+  description = "The role External Secrets gets through Pod Identity (phase D)."
+  value       = module.external_secrets_role.role_arn
+}
+```
+
+`terraform/app/terraform.tfvars.example` (C5a part)
+
+```hcl
+# ---------- GitHub Actions (the deploy roles) ----------
+# The same two values as in terraform/infra/terraform.tfvars
+github_oidc_subject_prefix = "repo:my-org@123456/my-repo@987654321"
+github_environment         = "production"
 ```

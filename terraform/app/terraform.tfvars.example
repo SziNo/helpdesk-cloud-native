@@ -15,3 +15,8 @@ db_allocated_storage_gb = 20
 # ---------- The app's secrets ----------
 # Raise by one to generate new values (secrets.tf); 1 for the first build
 app_secret_version = 1
+
+# ---------- GitHub Actions (the deploy roles) ----------
+# The same two values as in terraform/infra/terraform.tfvars
+github_oidc_subject_prefix = "repo:my-org@123456/my-repo@987654321"
+github_environment         = "production"

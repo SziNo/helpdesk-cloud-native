@@ -56,3 +56,14 @@ output "app_secret_name" {
   description = "The secret's name: aws secretsmanager get-secret-value --secret-id <this> shows the admin password."
   value       = aws_secretsmanager_secret.app.name
 }
+
+# ---------- The roles: what the deploy workflow needs (phase F) ----------
+output "github_frontend_role_arn" {
+  description = "The role the frontend deploy job assumes (GitHub OIDC, environment production)."
+  value       = aws_iam_role.github_frontend.arn
+}
+
+output "external_secrets_role_arn" {
+  description = "The role External Secrets gets through Pod Identity (phase D)."
+  value       = module.external_secrets_role.role_arn
+}
