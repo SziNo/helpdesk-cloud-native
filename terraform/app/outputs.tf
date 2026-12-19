@@ -45,3 +45,14 @@ output "cloudfront_distribution_id" {
   description = "The distribution: the deploy invalidates index.html here after an upload."
   value       = aws_cloudfront_distribution.frontend.id
 }
+
+# ---------- The app's secrets: what External Secrets and the admin need (phase D) ----------
+output "app_secret_arn" {
+  description = "The app's secret (DJANGO_SECRET_KEY, DJANGO_SUPERUSER_PASSWORD): External Secrets reads it."
+  value       = aws_secretsmanager_secret.app.arn
+}
+
+output "app_secret_name" {
+  description = "The secret's name: aws secretsmanager get-secret-value --secret-id <this> shows the admin password."
+  value       = aws_secretsmanager_secret.app.name
+}

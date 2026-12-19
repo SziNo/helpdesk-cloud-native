@@ -17,6 +17,7 @@ The platform's questions (the cluster, Karpenter, the Gateway, Argo CD...) are i
 5. [Phase C2: the database](#5-phase-c2-the-database)
 6. [Phase C3a: the frontend (S3 + CloudFront)](#6-phase-c3a-the-frontend-s3--cloudfront)
 7. [Phase C3b: the API through a VPC origin](#7-phase-c3b-the-api-through-a-vpc-origin)
+8. [Phase C4: the app's secrets (write-only)](#8-phase-c4-the-apps-secrets-write-only)
 
 ---
 
@@ -242,5 +243,48 @@ it?
 Django checks `Host` against `ALLOWED_HOSTS`, and the CSRF check compares origins: with the viewer's host
 (`<id>.cloudfront.net`) both see the address the browser really used. Without it Django would see the NLB's internal
 name. S3 is different: it finds the bucket by the `Host` header, so it must get its own name (CloudFront sets it).
+
+</details>
+
+## 8. Phase C4: the app's secrets (write-only)
+
+Notes: "Phase C4: the app's secrets (write-only)"
+
+**8.1** After the apply, where is the Django secret key: in the plan, in the state, in Secrets Manager?
+
+<details><summary>Answer</summary>
+
+Only in Secrets Manager. The value comes from an `ephemeral` resource (it exists only while Terraform runs) and goes
+through a write-only argument (`secret_string_wo`): Terraform sends it to AWS and keeps it nowhere. The plan shows it
+as hidden, the state does not have it at all.
+
+</details>
+
+**8.2** What is `secret_string_wo_version` for? What happens if you apply again without changing it?
+
+<details><summary>Answer</summary>
+
+Terraform cannot compare a value it never stored, so it writes the secret only when this number changes. Applying
+again without a change does nothing to the secret, even though a new random value is generated (and thrown away).
+To rotate by hand: raise `app_secret_version` and apply.
+
+</details>
+
+**8.3** Why `recovery_window_in_days = 0`?
+
+<details><summary>Answer</summary>
+
+By default a deleted secret waits 30 days before it is really gone, and its name stays taken. The lab is destroyed
+after every session: the next build would fail with "a secret with this name is already scheduled for deletion". In
+production the recovery window is a safety net and stays on.
+
+</details>
+
+**8.4** Why is the database password not in this secret?
+
+<details><summary>Answer</summary>
+
+RDS generates, keeps and rotates it (`manage_master_user_password`, phase C2) in its own secret. Copying it here would
+make a second copy that goes stale at the first rotation. External Secrets reads both secrets.
 
 </details>

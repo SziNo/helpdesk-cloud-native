@@ -6,6 +6,11 @@ terraform {
       source  = "hashicorp/aws"
       version = "~> 6.0" # the same major version as the other roots
     }
+
+    random = {
+      source  = "hashicorp/random"
+      version = "~> 3.7" # 3.7+: ephemeral random_password, never written to the state (secrets.tf)
+    }
   }
 
   # Partial configuration, like infra and platform: the bucket comes from backend.hcl.

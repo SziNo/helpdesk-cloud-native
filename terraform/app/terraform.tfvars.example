@@ -11,3 +11,7 @@ cluster_name = "my-project-eks"
 db_instance_class       = "db.t4g.micro"
 db_engine_version       = "18" # the major only: the same as postgres:18 in docker-compose and CI
 db_allocated_storage_gb = 20
+
+# ---------- The app's secrets ----------
+# Raise by one to generate new values (secrets.tf); 1 for the first build
+app_secret_version = 1
