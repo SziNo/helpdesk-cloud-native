@@ -83,3 +83,14 @@ variable "github_environment" {
   description = "The GitHub environment of the deploy jobs: the same as in terraform/infra/ (production)."
   type        = string
 }
+
+# ---------- The backend deploy (CodeBuild) ----------
+variable "kubectl_version" {
+  description = "kubectl for the deploy build, with the v (e.g. v1.35.0): within one minor version of the cluster."
+  type        = string
+
+  validation {
+    condition     = can(regex("^v[0-9]+\\.[0-9]+\\.[0-9]+$", var.kubectl_version))
+    error_message = "kubectl_version must look like v1.35.0."
+  }
+}

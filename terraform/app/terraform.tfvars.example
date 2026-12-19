@@ -20,3 +20,8 @@ app_secret_version = 1
 # The same two values as in terraform/infra/terraform.tfvars
 github_oidc_subject_prefix = "repo:my-org@123456/my-repo@987654321"
 github_environment         = "production"
+
+# ---------- The backend deploy (CodeBuild) ----------
+# The cluster's minor version (infra: kubernetes_version), its newest patch:
+#   curl -fsSL https://dl.k8s.io/release/stable-1.37.txt
+kubectl_version = "v1.37.0"

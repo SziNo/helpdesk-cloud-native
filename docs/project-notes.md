@@ -1986,3 +1986,405 @@ output "external_secrets_role_arn" {
 github_oidc_subject_prefix = "repo:my-org@123456/my-repo@987654321"
 github_environment         = "production"
 ```
+
+## Phase C5b: the backend deploy through CodeBuild in the VPC
+
+The answer to C5a's problem: GitHub Actions only **starts** a build; the build runs in the private subnets and talks
+to the EKS API through the cluster's **private** endpoint. The API stays closed to the internet.
+
+```text
+GitHub Actions (OIDC, environment production: approved, main only)
+   │ codebuild:StartBuild (COMMIT_SHA), then follows the build and its log
+   ▼
+CodeBuild "helpdesk-deploy" (private subnets, its own security group: out on 443 only)
+   │ its own role: eks:DescribeCluster → kubeconfig
+   ▼ 443, allowed by one rule on the cluster security group
+EKS private endpoint ── the access entry: the build's role is in the Kubernetes group "helpdesk-deployers"
+                         (what the group may do: a Role in the helpdesk namespace, phase D)
+```
+
+### What was added
+
+| File                       | What                                                                                                                                                 |
+| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `deploy.tf`                | the build's security group and the door into the API, its log group, its role, its access entry, the project, the GitHub role that may only start it |
+| `codebuild/deploy.yml`     | the buildspec: kubectl (pinned, checksum checked), the input check, the kubeconfig, a connection check (F adds the deploy)                           |
+| `variables.tf`             | `kubectl_version`                                                                                                                                    |
+| `outputs.tf`               | `github_deploy_role_arn`, `deploy_project_name`                                                                                                      |
+| `terraform.tfvars.example` | `kubectl_version = "v1.37.0"`                                                                                                                        |
+
+| Decision                          | Chosen                                                                                      | Rejected                                                                                                                                            |
+| --------------------------------- | ------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Where the steps are written       | `codebuild/deploy.yml` in this repository, read by Terraform (`NO_SOURCE` + `buildspec`)    | a buildspec in the source the build checks out: the commit being deployed would decide what the deploy does                                         |
+| The build's rights in the cluster | an access entry with a **Kubernetes group**, the rights in a Role in `helpdesk` (phase D)   | `AmazonEKSEditPolicy` for the namespace: no rights on `HTTPRoute` and `ExternalSecret` (CRDs); `AmazonEKSAdminPolicy`: far more than a deploy needs |
+| The network                       | own security group, out on 443 only; one ingress rule on the cluster security group         | the cluster security group on the build: the build would be a "node" for every rule that trusts that group (the database too)                       |
+| Logs                              | a log group made by Terraform, 7 days                                                       | made by CodeBuild on the first build: no retention (kept forever) and not destroyed with the root                                                   |
+| kubectl                           | downloaded at a pinned version, SHA-256 checked                                             | whatever the image has: an unknown version, it changes when AWS updates the image                                                                   |
+| The GitHub role                   | `StartBuild`, `BatchGetBuilds`, reading the log: nothing in the cluster, nothing in the VPC | the GitHub role with cluster access: needs the runner to reach the API, the C5a problem                                                             |
+| Machine size                      | `BUILD_GENERAL1_SMALL`, billed per minute only while a build runs                           | a bigger machine: kubectl does not need it; a CodeBuild Lambda machine: cheaper, but it cannot run in a VPC                                         |
+| One deploy at a time              | `concurrent_build_limit = 1`, `build_timeout = 20`                                          | parallel builds: two rollouts of the same Deployment would overlap                                                                                  |
+
+**A known limit:** whoever may assume the GitHub deploy role could start the build with an overridden buildspec (an
+API parameter that IAM cannot forbid). That role is assumable only by an approved job on `main`, the same trust as
+the template's admin apply role, so it adds no new door.
+
+**The cost:** a build is a few minutes on the smallest machine, a few cents each. No running cost: nothing runs
+between builds (the log group's few KB are free).
+
+### How it works
+
+**Who may assume the build's role:** only CodeBuild, and only for this project. The project's ARN is built from its
+name, because the role must exist before the project (the project needs the role):
+
+```hcl
+condition {
+  test     = "StringEquals"
+  variable = "aws:SourceArn"
+  values   = [local.deploy_project_arn] # arn:aws:codebuild:<region>:<account>:project/helpdesk-deploy
+}
+```
+
+**The door into the API:** the private endpoint's network interfaces have the cluster security group, which lets in
+only itself (the nodes). One rule adds the builds, on 443:
+
+```hcl
+resource "aws_vpc_security_group_ingress_rule" "cluster_api_from_deploy" {
+  security_group_id            = local.cluster_security_group_id
+  referenced_security_group_id = aws_security_group.deploy.id
+  ip_protocol                  = "tcp"
+  from_port                    = 443
+  to_port                      = 443
+}
+```
+
+**In the cluster:** the access entry puts the build's role into a Kubernetes group, with no AWS access policy. Until
+phase D writes a Role for that group, the build may enter the cluster but do nothing: `kubectl auth can-i --list` in
+the buildspec shows exactly that in the live phase.
+
+**The only input:** `COMMIT_SHA`, checked first. Everything else (the cluster, the namespace, the kubectl version)
+comes from Terraform, not from the caller:
+
+```yaml
+- '[[ "${COMMIT_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || { echo "COMMIT_SHA must be a full commit SHA"; exit 1; }'
+```
+
+### The code, with its comments
+
+`terraform/app/deploy.tf`
+
+```hcl
+# ==========================================================================================
+# The backend deploy: a CodeBuild project that runs INSIDE the VPC (phase C5b).
+# The EKS API accepts only my IP from the internet, so a GitHub-hosted runner cannot reach it.
+# GitHub Actions (OIDC, after my approval) only STARTS this build; the build runs in the private
+# subnets and talks to the API through the cluster's PRIVATE endpoint. The API stays closed.
+#
+#   GitHub Actions ──StartBuild──► CodeBuild (private subnets) ──443──► EKS private endpoint
+# ==========================================================================================
+
+locals {
+  deploy_name = "${var.project_name}-deploy"
+  account_id  = data.aws_caller_identity.current.account_id # frontend.tf looks it up
+
+  # The namespace the build deploys to, and the Kubernetes group of the build's role there
+  # (what the group may do: a Role in that namespace, phase D).
+  app_namespace    = "helpdesk"
+  deploy_k8s_group = "helpdesk-deployers"
+
+  # The project's ARN, built from its name: the role's trust needs it before the project exists.
+  deploy_project_arn = "arn:aws:codebuild:${var.region}:${local.account_id}:project/${local.deploy_name}"
+}
+
+# ---------- The network: the build's firewall, and a door into the API ----------
+resource "aws_security_group" "deploy" {
+  name        = local.deploy_name
+  description = "CodeBuild deploy builds: out on 443 only"
+  vpc_id      = local.vpc_id
+}
+
+# Out: HTTPS only. The EKS API (private endpoint), GitHub (the manifests, phase F), dl.k8s.io (kubectl),
+# the AWS APIs (STS, EKS).
+# DNS needs no rule: the VPC's own resolver is not filtered by security groups.
+resource "aws_vpc_security_group_egress_rule" "deploy_https" {
+  security_group_id = aws_security_group.deploy.id
+  description       = "HTTPS out: EKS API, GitHub, dl.k8s.io, AWS APIs"
+  cidr_ipv4         = "0.0.0.0/0"
+  ip_protocol       = "tcp"
+  from_port         = 443
+  to_port           = 443
+}
+
+# In to the cluster: the private endpoint's network interfaces have the cluster security group, which lets in
+# only itself (the nodes). This rule adds the builds, on 443 only. Destroyed with this root.
+resource "aws_vpc_security_group_ingress_rule" "cluster_api_from_deploy" {
+  security_group_id            = local.cluster_security_group_id
+  description                  = "EKS API from the ${local.deploy_name} CodeBuild builds"
+  referenced_security_group_id = aws_security_group.deploy.id
+  ip_protocol                  = "tcp"
+  from_port                    = 443
+  to_port                      = 443
+}
+
+# ---------- The build's logs ----------
+# Created here (not by CodeBuild on the first build) so that it has a retention and is destroyed with the root.
+resource "aws_cloudwatch_log_group" "deploy" {
+  name              = "/aws/codebuild/${local.deploy_name}"
+  retention_in_days = 7
+}
+
+# ---------- The build's own role: what the build may do in AWS ----------
+data "aws_iam_policy_document" "codebuild_trust" {
+  statement {
+    actions = ["sts:AssumeRole"]
+
+    principals {
+      type        = "Service"
+      identifiers = ["codebuild.amazonaws.com"]
+    }
+
+    # Only for THIS project: the ARN is built from its name, so there is no cycle (role ↔ project).
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceArn"
+      values   = [local.deploy_project_arn]
+    }
+  }
+}
+
+resource "aws_iam_role" "codebuild_deploy" {
+  name               = "${local.deploy_name}-codebuild"
+  assume_role_policy = data.aws_iam_policy_document.codebuild_trust.json
+}
+
+data "aws_iam_policy_document" "codebuild_deploy" {
+  # Write its own log streams, in its own log group.
+  statement {
+    sid       = "WriteTheLogs"
+    actions   = ["logs:CreateLogStream", "logs:PutLogEvents"]
+    resources = ["${aws_cloudwatch_log_group.deploy.arn}:*"]
+  }
+
+  # A build in a VPC: CodeBuild creates a network interface for every build. The describe calls cannot be
+  # limited to a resource (AWS's documented policy for VPC builds).
+  statement {
+    sid = "NetworkInterfacesInTheVpc"
+    actions = [
+      "ec2:CreateNetworkInterface",
+      "ec2:DeleteNetworkInterface",
+      "ec2:DescribeNetworkInterfaces",
+      "ec2:DescribeDhcpOptions",
+      "ec2:DescribeSubnets",
+      "ec2:DescribeSecurityGroups",
+      "ec2:DescribeVpcs",
+    ]
+    resources = ["*"]
+  }
+
+  # ...and attach it, but only in our private subnets and only for CodeBuild.
+  statement {
+    sid       = "AttachOnlyInOurSubnets"
+    actions   = ["ec2:CreateNetworkInterfacePermission"]
+    resources = ["arn:aws:ec2:${var.region}:${local.account_id}:network-interface/*"]
+
+    condition {
+      test     = "ArnEquals"
+      variable = "ec2:Subnet"
+      values   = [for id in local.private_subnet_ids : "arn:aws:ec2:${var.region}:${local.account_id}:subnet/${id}"]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "ec2:AuthorizedService"
+      values   = ["codebuild.amazonaws.com"]
+    }
+  }
+
+  # aws eks update-kubeconfig reads the cluster's endpoint and certificate.
+  statement {
+    sid       = "FindTheCluster"
+    actions   = ["eks:DescribeCluster"]
+    resources = [data.aws_eks_cluster.this.arn]
+  }
+}
+
+resource "aws_iam_role_policy" "codebuild_deploy" {
+  name   = "deploy-build"
+  role   = aws_iam_role.codebuild_deploy.id
+  policy = data.aws_iam_policy_document.codebuild_deploy.json
+}
+
+# ---------- The build's rights IN the cluster ----------
+# An access entry with a Kubernetes group and no AWS access policy: what the group may do is a Role in the
+# helpdesk namespace (phase D, RBAC). AmazonEKSEditPolicy would not cover the HTTPRoute and the ExternalSecret.
+resource "aws_eks_access_entry" "codebuild_deploy" {
+  cluster_name      = var.cluster_name
+  principal_arn     = aws_iam_role.codebuild_deploy.arn
+  type              = "STANDARD"
+  kubernetes_groups = [local.deploy_k8s_group]
+}
+
+# ---------- The project ----------
+resource "aws_codebuild_project" "deploy" {
+  name         = local.deploy_name
+  description  = "The backend deploy, inside the VPC (started by GitHub Actions)"
+  service_role = aws_iam_role.codebuild_deploy.arn
+  # Minutes: a hanging rollout must not run (and cost) for hours.
+  build_timeout = 20
+  # One deploy at a time: two rollouts must not overlap.
+  concurrent_build_limit = 1
+
+  # The steps are in this repository (codebuild/deploy.yml), read by Terraform: not taken from the commit
+  # being deployed. The manifests are fetched by commit SHA in phase F.
+  source {
+    type      = "NO_SOURCE"
+    buildspec = file("${path.module}/codebuild/deploy.yml")
+  }
+
+  artifacts {
+    type = "NO_ARTIFACTS"
+  }
+
+  environment {
+    # The smallest machine (3 GB, 2 vCPU): kubectl needs little. Billed per minute, only while a build runs.
+    compute_type = "BUILD_GENERAL1_SMALL"
+    image        = "aws/codebuild/amazonlinux-x86_64-standard:5.0" # AWS's image: the AWS CLI is in it
+    type         = "LINUX_CONTAINER"
+
+    environment_variable {
+      name  = "CLUSTER_NAME"
+      value = var.cluster_name
+    }
+
+    environment_variable {
+      name  = "APP_NAMESPACE"
+      value = local.app_namespace
+    }
+
+    environment_variable {
+      name  = "KUBECTL_VERSION"
+      value = var.kubectl_version
+    }
+  }
+
+  # Inside the VPC: the private subnets (out through the NAT), with the security group above.
+  vpc_config {
+    vpc_id             = local.vpc_id
+    subnets            = local.private_subnet_ids
+    security_group_ids = [aws_security_group.deploy.id]
+  }
+
+  logs_config {
+    cloudwatch_logs {
+      group_name = aws_cloudwatch_log_group.deploy.name
+    }
+  }
+
+  # The role's policy must exist before the first build, or the build cannot even create its network interface.
+  depends_on = [aws_iam_role_policy.codebuild_deploy]
+}
+
+# ---------- GitHub Actions: may START the build, nothing else ----------
+resource "aws_iam_role" "github_deploy" {
+  name               = "${var.project_name}-gha-deploy"
+  assume_role_policy = data.aws_iam_policy_document.github_deploy_trust.json # iam.tf: approved jobs from main
+}
+
+data "aws_iam_policy_document" "github_deploy" {
+  # Start the build and follow it (status, phases).
+  statement {
+    sid       = "StartAndWatchTheBuild"
+    actions   = ["codebuild:StartBuild", "codebuild:BatchGetBuilds"]
+    resources = [aws_codebuild_project.deploy.arn]
+  }
+
+  # Read the build's log, to show it in the GitHub job.
+  statement {
+    sid       = "ReadTheBuildLog"
+    actions   = ["logs:GetLogEvents", "logs:FilterLogEvents"]
+    resources = ["${aws_cloudwatch_log_group.deploy.arn}:*"]
+  }
+}
+
+resource "aws_iam_role_policy" "github_deploy" {
+  name   = "start-deploy"
+  role   = aws_iam_role.github_deploy.id
+  policy = data.aws_iam_policy_document.github_deploy.json
+}
+```
+
+`terraform/app/codebuild/deploy.yml`
+
+```yaml
+# The backend deploy, run by CodeBuild INSIDE the VPC: it reaches the EKS API through the private endpoint.
+# Phase C5b: only the connection check (can this build reach the cluster, and what may it do there?).
+# Phase F adds the real steps: the migration Job, kubectl apply -k, the rollout.
+#
+# Input (an environment override from the GitHub workflow): COMMIT_SHA, the commit to deploy.
+# Set by Terraform (deploy.tf): CLUSTER_NAME, APP_NAMESPACE, KUBECTL_VERSION. Set by CodeBuild: AWS_REGION.
+version: 0.2
+
+env:
+  shell: bash
+
+phases:
+  install:
+    commands:
+      # kubectl at the version the tfvars pin (within one minor version of the cluster), checked against its
+      # published SHA-256: a changed or broken download stops the build.
+      - curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+      - curl -fsSLo /tmp/kubectl.sha256 "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl.sha256"
+      - echo "$(cat /tmp/kubectl.sha256)  /usr/local/bin/kubectl" | sha256sum --check
+      - chmod +x /usr/local/bin/kubectl
+
+  pre_build:
+    commands:
+      # The only input from outside: exactly 40 hex characters, or the build stops here.
+      - '[[ "${COMMIT_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || { echo "COMMIT_SHA must be a full commit SHA"; exit 1; }'
+      # kubeconfig for the build's own role (the access entry of deploy.tf)
+      - aws eks update-kubeconfig --name "$CLUSTER_NAME" --region "$AWS_REGION"
+
+  build:
+    commands:
+      # The connection check: the API answers through the private endpoint, and the role's rights are listed.
+      - kubectl version
+      - kubectl auth can-i --list --namespace "$APP_NAMESPACE"
+```
+
+`terraform/app/variables.tf` (C5b part)
+
+```hcl
+# ---------- The backend deploy (CodeBuild) ----------
+variable "kubectl_version" {
+  description = "kubectl for the deploy build, with the v (e.g. v1.35.0): within one minor version of the cluster."
+  type        = string
+
+  validation {
+    condition     = can(regex("^v[0-9]+\\.[0-9]+\\.[0-9]+$", var.kubectl_version))
+    error_message = "kubectl_version must look like v1.35.0."
+  }
+}
+```
+
+`terraform/app/outputs.tf` (C5b part)
+
+```hcl
+# ---------- The backend deploy (phase F) ----------
+output "github_deploy_role_arn" {
+  description = "The role the backend deploy job assumes: it may only start and watch the CodeBuild build."
+  value       = aws_iam_role.github_deploy.arn
+}
+
+output "deploy_project_name" {
+  description = "The CodeBuild project that deploys the backend from inside the VPC."
+  value       = aws_codebuild_project.deploy.name
+}
+```
+
+`terraform/app/terraform.tfvars.example` (C5b part)
+
+```hcl
+# ---------- The backend deploy (CodeBuild) ----------
+# The cluster's minor version (infra: kubernetes_version), its newest patch:
+#   curl -fsSL https://dl.k8s.io/release/stable-1.37.txt
+kubectl_version = "v1.37.0"
+```

@@ -19,6 +19,7 @@ The platform's questions (the cluster, Karpenter, the Gateway, Argo CD...) are i
 7. [Phase C3b: the API through a VPC origin](#7-phase-c3b-the-api-through-a-vpc-origin)
 8. [Phase C4: the app's secrets (write-only)](#8-phase-c4-the-apps-secrets-write-only)
 9. [Phase C5a: the roles (frontend upload, External Secrets)](#9-phase-c5a-the-roles-frontend-upload-external-secrets)
+10. [Phase C5b: the backend deploy through CodeBuild](#10-phase-c5b-the-backend-deploy-through-codebuild)
 
 ---
 
@@ -333,5 +334,50 @@ a problem, and what happens if phase D installs External Secrets under other nam
 Not a problem: the association is only a mapping (cluster + namespace + ServiceAccount → role), checked when a pod
 starts. With other names nothing matches: the pods start without AWS credentials, and every ExternalSecret fails
 with an authentication error. So D must use exactly `external-secrets` / `external-secrets`.
+
+</details>
+
+## 10. Phase C5b: the backend deploy through CodeBuild
+
+Notes: "Phase C5b: the backend deploy through CodeBuild in the VPC"
+
+**10.1** How does a deploy started from GitHub Actions reach the EKS API, when the API accepts only my IP from the
+internet?
+
+<details><summary>Answer</summary>
+
+GitHub Actions only starts a CodeBuild build (`codebuild:StartBuild`). The build runs in the private subnets of the
+VPC and talks to the cluster's **private** endpoint, which the internet never sees; one security group rule lets the
+build's security group in on 443. The GitHub role itself has no cluster access at all.
+
+</details>
+
+**10.2** Why is the buildspec in this repository and read by Terraform, and not in the source the build checks out?
+
+<details><summary>Answer</summary>
+
+With the buildspec in the checked-out source, the commit being deployed would decide what the deploy does: a change
+to that file would run with the build's cluster rights. Read by Terraform, the steps change only through a reviewed
+and applied Terraform change; the caller gives only `COMMIT_SHA`, checked by a regex first.
+
+</details>
+
+**10.3** Why does the build's role get a Kubernetes group and no `AmazonEKSEditPolicy`?
+
+<details><summary>Answer</summary>
+
+`AmazonEKSEditPolicy` is Kubernetes' built-in `edit` role: it has no rights on CRDs such as `HTTPRoute` and
+`ExternalSecret`, which the app's manifests contain. A group with a Role written for exactly the app's objects in
+`helpdesk` (phase D) gives what the deploy needs and nothing more.
+
+</details>
+
+**10.4** Why does the build get its own security group instead of the cluster security group, which would already
+reach the API?
+
+<details><summary>Answer</summary>
+
+Everything that trusts the cluster security group would then trust the build too: the database's rule (C2) lets in
+that group, so the build could connect to PostgreSQL. Its own group reaches only what is opened for it: the API, on 443.
 
 </details>
