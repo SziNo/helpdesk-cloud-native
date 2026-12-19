@@ -3171,3 +3171,325 @@ terraform {
   }
 }
 ```
+
+## Phase D2: External Secrets (the secrets reach the namespace)
+
+The two secrets live in AWS Secrets Manager: the database login (kept and rotated by RDS, C2) and the app's own
+(`helpdesk/app`, C4). The pods need them as environment variables. External Secrets Operator (ESO) is the bridge:
+it reads Secrets Manager with its Pod Identity role (C5a) and writes ordinary Kubernetes Secrets in `helpdesk`.
+
+```text
+Secrets Manager                      External Secrets (namespace external-secrets)          helpdesk namespace
+  rds!db-...   {username, password} ──► SecretStore "aws-secrets-manager" ──► ExternalSecret ──► Secret db-credentials
+  helpdesk/app {DJANGO_SECRET_KEY,   ──►   (the controller's Pod Identity  ──► ExternalSecret ──► Secret app-secrets
+                DJANGO_SUPERUSER_...}       role: read two ARNs only)
+```
+
+### What was added
+
+| File                                             | What                                                                              |
+| ------------------------------------------------ | --------------------------------------------------------------------------------- |
+| `external-secrets.tf`                            | the operator's namespace, the operator (public chart), our chart's release        |
+| `charts/app-secrets/` (Chart, values, templates) | the SecretStore and the two ExternalSecrets; test values for the CI's `helm lint` |
+| `variables.tf`                                   | `external_secrets_chart_version`: an exact version                                |
+| `terraform.tfvars.example`                       | the version, with the command that finds the newest                               |
+
+| Decision                              | Chosen                                                                      | Rejected, and why                                                                                                                                                                                            |
+| ------------------------------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| How the secrets reach the pods        | External Secrets: Secrets Manager → Kubernetes Secret, refreshed every hour | the Secrets Store CSI driver: mounts files, the app reads environment variables; the deploy reading Secrets Manager and running `kubectl create secret`: the deploy would hold the passwords (D1 forbids it) |
+| Where ESO is installed                | the app root                                                                | the template's platform root: a template change for one project; it can move there when a second project needs it                                                                                            |
+| SecretStore or ClusterSecretStore     | a namespaced `SecretStore` in `helpdesk`                                    | a `ClusterSecretStore`: any namespace could read the two secrets through it                                                                                                                                  |
+| The SecretStore's login               | none written: the controller's own Pod Identity credentials                 | a stored access key in a Kubernetes Secret: a long-lived key, the thing Pod Identity exists to avoid                                                                                                         |
+| SecretStore and ExternalSecrets as    | a small local chart (`charts/app-secrets`), with `chartHash`                | `kubernetes_manifest`: it checks the CRDs at plan time, before the operator has installed them (the template's Karpenter and Gateway reason); the Kustomize files: the RDS secret's ARN is known only here   |
+| The database secret's keys            | listed one by one (`username` → `DB_USER`, `password` → `DB_PASSWORD`)      | `dataFrom.extract`: RDS's JSON has other keys too (`engine`, `host` in some versions) and its names are not the ones `settings.py` reads                                                                     |
+| The app secret's keys                 | `dataFrom.extract`: every key of `helpdesk/app`                             | listing them: a new key in `secrets.tf` would need a chart change too                                                                                                                                        |
+| `refreshInterval`                     | `1h`                                                                        | very short (a minute): a Secrets Manager API call per minute per secret, for values that change every 7 days at most                                                                                         |
+| Where ESO's pods run                  | the Karpenter nodes (`node-role=apps`)                                      | the system nodes: full (at most 17 pods each; "Too many pods" in live test 2)                                                                                                                                |
+| The operator namespace's pod security | `enforce: baseline`, `warn: restricted`                                     | `enforce: restricted` without having seen the chart's pods pass: a failed install in the live phase; nothing: a privileged pod would be allowed                                                              |
+| The chart version                     | an exact version in the tfvars, checked by a regex                          | a range or none: a new chart version would arrive unseen, with every `terraform apply`                                                                                                                       |
+
+**Open points for later phases:**
+
+- **The pods and a rotated password:** ESO updates the Secret within an hour of a rotation, but a pod reads its
+  environment only at start. Phase E decides how the backend notices (a restart; a lab session is shorter than the
+  7-day rotation, so it does not hit us now).
+- **`enforce: restricted` for the operator:** if the live phase shows no warning at install, the namespace moves up
+  to `restricted`.
+
+### How it works
+
+**Two releases, in order.** The operator brings the CRDs and a webhook that checks every SecretStore and
+ExternalSecret. Our chart can install only after both exist and run, so the first release waits for its pods
+(`wait = true`) and the second depends on it:
+
+```hcl
+resource "helm_release" "external_secrets" {
+  # ...
+  wait       = true
+  depends_on = [module.external_secrets_role] # the Pod Identity association before the pods start
+}
+
+resource "helm_release" "app_secrets" {
+  # ...
+  depends_on = [helm_release.external_secrets]
+}
+```
+
+**The names that must match** (three places, three phases):
+
+| Name                                    | Set in                    | Used by                                            |
+| --------------------------------------- | ------------------------- | -------------------------------------------------- |
+| namespace `external-secrets`            | `iam.tf` locals (C5a)     | the association, the namespace here                |
+| ServiceAccount `external-secrets`       | `iam.tf` locals (C5a)     | the association, the chart's `serviceAccount.name` |
+| Secrets `db-credentials`, `app-secrets` | `charts/app-secrets` (D2) | the Deployment's `envFrom` (phase E)               |
+
+**A database key, mapped:** the remote secret is JSON; `property` picks one key of it, `secretKey` names it in the
+Kubernetes Secret, the same name the app reads:
+
+```yaml
+data:
+  - secretKey: DB_USER
+    remoteRef:
+      key: arn:aws:secretsmanager:...:secret:rds!db-...
+      property: username
+```
+
+**Checked before the commit:** `terraform validate`; the chart's YAML parsed with the templates replaced by test
+values. The CI's `helm-charts` job runs `helm lint` and `helm template` on it with `ci/test-values.yaml`.
+
+**Checked against the chart version we install (3.0.0, the newest on 2026-12-19),** because a new major version can
+rename values or drop an API version:
+
+```bash
+# Do our values still exist? installCRDs, serviceAccount.create/name, nodeSelector, webhook/certController.nodeSelector
+helm show values external-secrets/external-secrets --version 3.0.0 \
+  | grep -nE '^(installCRDs|serviceAccount|nodeSelector|webhook|certController):|^  (create|name|nodeSelector):'
+# Which API versions does the SecretStore CRD serve? The CRDs are templates here (installCRDs), so
+# `helm show crds` prints nothing: render the chart and look in the CRD's own section.
+helm template x external-secrets/external-secrets --version 3.0.0 > /tmp/eso-3.0.0.yaml
+sed -n '/name: secretstores.external-secrets.io/,/^---/p' /tmp/eso-3.0.0.yaml \
+  | grep -E 'name: v[0-9][a-z0-9]*$|served:|storage:'
+```
+
+Result: every value is there; the SecretStore CRD serves **only `v1`** (`served: true`, `storage: true`): the old
+`v1beta1` is gone, so manifests still written for `v1beta1` would be refused. Our chart uses `v1`.
+
+### The code, with its comments
+
+`terraform/app/external-secrets.tf`
+
+```hcl
+# ==========================================================================================
+# External Secrets (phase D2): copies the app's two secrets from AWS Secrets Manager into Kubernetes Secrets
+# in the helpdesk namespace. The pods read them as environment variables (phase E).
+#
+#   Secrets Manager ──(Pod Identity role, iam.tf)──► External Secrets ──► Secret db-credentials
+#                                                                      └──► Secret app-secrets
+#
+# Two Helm releases: the operator (a public chart: its CRDs, the controller, its webhook), then our own small
+# chart with the SecretStore and the two ExternalSecrets (objects of those CRDs, so after the first release).
+# ==========================================================================================
+
+# ---------- The operator's namespace ----------
+resource "kubernetes_namespace_v1" "external_secrets" {
+  metadata {
+    name = local.external_secrets_namespace # "external-secrets": the Pod Identity association expects it (iam.tf)
+
+    labels = {
+      # baseline: no privileged pods, no host network or host paths. The chart's pods are meant to meet
+      # restricted too: warn shows it at install if they do not (checked in the live phase, H).
+      "pod-security.kubernetes.io/enforce" = "baseline"
+      "pod-security.kubernetes.io/warn"    = "restricted"
+    }
+  }
+}
+
+# ---------- The operator ----------
+resource "helm_release" "external_secrets" {
+  name       = "external-secrets"
+  repository = "https://charts.external-secrets.io"
+  chart      = "external-secrets"
+  version    = var.external_secrets_chart_version # pinned: an upgrade is a tfvars change, seen in the plan
+  namespace  = kubernetes_namespace_v1.external_secrets.metadata[0].name
+
+  # Wait until every pod is ready (the webhook too): the second release's objects are checked by that webhook.
+  wait    = true
+  timeout = 600 # seconds: a new Karpenter node may have to start first
+
+  values = [yamlencode({
+    # The CRDs (SecretStore, ExternalSecret...) come with the chart.
+    installCRDs = true
+
+    # The ServiceAccount the Pod Identity association names (iam.tf): the same name, or no AWS credentials.
+    serviceAccount = {
+      create = true
+      name   = local.external_secrets_service_account
+    }
+
+    # On the Karpenter nodes (node-role=apps), like the platform's observability: the two system nodes are
+    # full (at most 17 pods each, live test 2). Three pods: the controller, its webhook, its cert controller.
+    nodeSelector   = { "node-role" = "apps" }
+    webhook        = { nodeSelector = { "node-role" = "apps" } }
+    certController = { nodeSelector = { "node-role" = "apps" } }
+  })]
+
+  # The association first: a pod gets its Pod Identity credentials when it starts (C5a), not later.
+  depends_on = [module.external_secrets_role]
+}
+
+# ---------- Our chart: the SecretStore and the two ExternalSecrets ----------
+# A local chart, not kubernetes_manifest: the CRDs exist only after the release above (the same reason as the
+# platform's Karpenter nodes and Gateway). chartHash: an edited template is a change of the values (live test 2).
+locals {
+  app_secrets_chart_dir  = "${path.module}/charts/app-secrets"
+  app_secrets_chart_hash = sha1(join("", [for f in fileset(local.app_secrets_chart_dir, "**") : filesha1("${local.app_secrets_chart_dir}/${f}")]))
+}
+
+resource "helm_release" "app_secrets" {
+  name      = "app-secrets"
+  chart     = local.app_secrets_chart_dir
+  namespace = kubernetes_namespace_v1.app.metadata[0].name # helpdesk: the Secrets are made where the pods are
+
+  values = [yamlencode({
+    chartHash = local.app_secrets_chart_hash # unused by the templates: only to trigger an upgrade
+
+    region        = var.region
+    dbSecretArn   = aws_db_instance.this.master_user_secret[0].secret_arn # database.tf: RDS's own secret
+    appSecretName = aws_secretsmanager_secret.app.name                    # secrets.tf: helpdesk/app
+    # A rotated database password (RDS: every 7 days) reaches the Secret within an hour. The pods read their
+    # environment only at start: phase E decides how they notice (a restart).
+    refreshInterval = "1h"
+  })]
+
+  depends_on = [helm_release.external_secrets]
+}
+```
+
+`terraform/app/charts/app-secrets/Chart.yaml`
+
+```yaml
+apiVersion: v2
+name: app-secrets
+description: The app's SecretStore and ExternalSecrets (Terraform installs it after the External Secrets CRDs)
+type: application
+version: 0.1.0
+```
+
+`terraform/app/charts/app-secrets/values.yaml`
+
+```yaml
+# Every value comes from Terraform (terraform/app/external-secrets.tf). Empty here on purpose: the templates use
+# `required`, so a missing value fails the install with a clear message instead of an ExternalSecret that never syncs.
+region: ""
+# The database password's secret: made and rotated by RDS (database.tf), its name is rds!db-<id>, so the ARN
+dbSecretArn: ""
+# The app's own secret (secrets.tf): helpdesk/app
+appSecretName: ""
+# How often External Secrets reads Secrets Manager again (a rotated value reaches the Kubernetes Secret)
+refreshInterval: ""
+```
+
+`terraform/app/charts/app-secrets/ci/test-values.yaml`
+
+```yaml
+# Test values for CI only (helm lint / helm template in .github/workflows/terraform-pr.yml).
+# The real values come from Terraform (terraform/app/external-secrets.tf); values.yaml stays empty on purpose.
+region: eu-west-1
+dbSecretArn: arn:aws:secretsmanager:eu-west-1:123456789012:secret:rds!db-0a1b2c3d-AbCdEf
+appSecretName: my-project/app
+refreshInterval: 1h
+```
+
+`terraform/app/charts/app-secrets/templates/secretstore.yaml`
+
+```yaml
+# WHERE the secrets come from: AWS Secrets Manager in our region.
+# No `auth` block: External Secrets uses its own controller's credentials, the Pod Identity role of
+# terraform/app/iam.tf, which may read exactly two secrets. A namespaced SecretStore: only ExternalSecrets in
+# THIS namespace can use it.
+apiVersion: external-secrets.io/v1
+kind: SecretStore
+metadata:
+  name: aws-secrets-manager
+spec:
+  provider:
+    aws:
+      service: SecretsManager
+      region: {{ required "region is required" .Values.region | quote }}
+```
+
+`terraform/app/charts/app-secrets/templates/externalsecret-db.yaml`
+
+```yaml
+# The database login: two keys of the secret RDS keeps (JSON: username, password) become two keys of the
+# Kubernetes Secret "db-credentials", named like the environment variables settings.py reads.
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: db-credentials
+spec:
+  refreshInterval: {{ required "refreshInterval is required" .Values.refreshInterval | quote }}
+  secretStoreRef:
+    name: aws-secrets-manager
+    kind: SecretStore
+  target:
+    name: db-credentials
+    # Owner: the Secret belongs to this ExternalSecret and is deleted with it
+    creationPolicy: Owner
+  data:
+    - secretKey: DB_USER
+      remoteRef:
+        key: {{ required "dbSecretArn is required" .Values.dbSecretArn | quote }}
+        property: username
+    - secretKey: DB_PASSWORD
+      remoteRef:
+        key: {{ .Values.dbSecretArn | quote }}
+        property: password
+```
+
+`terraform/app/charts/app-secrets/templates/externalsecret-app.yaml`
+
+```yaml
+# The app's own secrets: every key of the JSON in helpdesk/app (DJANGO_SECRET_KEY, DJANGO_SUPERUSER_PASSWORD)
+# becomes a key of the Kubernetes Secret "app-secrets". dataFrom.extract: the keys are not listed here, so a
+# new key in secrets.tf needs no change in this chart.
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: app-secrets
+spec:
+  refreshInterval: {{ required "refreshInterval is required" .Values.refreshInterval | quote }}
+  secretStoreRef:
+    name: aws-secrets-manager
+    kind: SecretStore
+  target:
+    name: app-secrets
+    creationPolicy: Owner
+  dataFrom:
+    - extract:
+        key: {{ required "appSecretName is required" .Values.appSecretName | quote }}
+```
+
+`terraform/app/variables.tf` (D2 part)
+
+```hcl
+# ---------- External Secrets (phase D2) ----------
+variable "external_secrets_chart_version" {
+  description = "Version of the external-secrets Helm chart (charts.external-secrets.io), e.g. 1.2.0."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[0-9]+\\.[0-9]+\\.[0-9]+$", var.external_secrets_chart_version))
+    error_message = "external_secrets_chart_version must be an exact version like 1.2.0 (no range, no v)."
+  }
+}
+```
+
+`terraform/app/terraform.tfvars.example` (D2 part)
+
+```hcl
+# ---------- External Secrets (phase D2) ----------
+# The newest version (it must serve the external-secrets.io/v1 API: chart 0.17 or newer; 3.0.0 serves only v1):
+#   helm repo add external-secrets https://charts.external-secrets.io && helm search repo external-secrets/external-secrets
+external_secrets_chart_version = "3.0.0"
+```

@@ -25,3 +25,8 @@ github_environment         = "production"
 # The cluster's minor version (infra: kubernetes_version), its newest patch:
 #   curl -fsSL https://dl.k8s.io/release/stable-1.37.txt
 kubectl_version = "v1.37.0"
+
+# ---------- External Secrets (phase D2) ----------
+# The newest version (it must serve the external-secrets.io/v1 API: chart 0.17 or newer; 3.0.0 serves only v1):
+#   helm repo add external-secrets https://charts.external-secrets.io && helm search repo external-secrets/external-secrets
+external_secrets_chart_version = "3.0.0"
