@@ -16,6 +16,7 @@ The platform's questions (the cluster, Karpenter, the Gateway, Argo CD...) are i
 4. [Phase C1: the app root's skeleton](#4-phase-c1-the-app-roots-skeleton)
 5. [Phase C2: the database](#5-phase-c2-the-database)
 6. [Phase C3a: the frontend (S3 + CloudFront)](#6-phase-c3a-the-frontend-s3--cloudfront)
+7. [Phase C3b: the API through a VPC origin](#7-phase-c3b-the-api-through-a-vpc-origin)
 
 ---
 
@@ -193,5 +194,53 @@ keeps its URL, and React Router shows the ticket.
 `cloudfront.amazonaws.com` is every CloudFront distribution of every AWS account. Without the condition anybody could
 create a distribution with our bucket as its origin and OAC, and read the files through it (the "confused deputy"
 problem). The condition narrows it to one distribution: ours.
+
+</details>
+
+## 7. Phase C3b: the API through a VPC origin
+
+Notes: "Phase C3b: the API through a VPC origin"
+
+**7.1** The first plan was a public NLB with a secret header from CloudFront. Why is an internal NLB with a VPC origin
+better?
+
+<details><summary>Answer</summary>
+
+Nobody can skip CloudFront: the NLB has no public address. The traffic from CloudFront to the NLB stays on AWS's
+network; with a public NLB it would be plain HTTP over the internet (no own domain, so no certificate), logins and
+tokens included. And there is no secret to keep, store and rotate in three places.
+
+</details>
+
+**7.2** The default behavior has `redirect-to-https`, the `/api/*` behavior `https-only`. Why the difference?
+
+<details><summary>Answer</summary>
+
+A redirect (301) is harmless for a page: the browser loads it again over HTTPS. For an API call it is not: after a
+301 the browser sends a POST again as a GET, without its body. `https-only` answers a plain-HTTP API call with an error
+at once, instead of turning it into a different request.
+
+</details>
+
+**7.3** Why is the NLB found with `data "aws_lb"` and tags, and what happens when a second `LoadBalancer` Service
+appears in the cluster?
+
+<details><summary>Answer</summary>
+
+The NLB is made by the AWS Load Balancer Controller, not by Terraform, so Terraform does not know its name; the
+controller puts the same tags on everything it makes (the cluster's name, `LoadBalancer`). With a second
+`LoadBalancer` Service two NLBs match: the data source stops the plan with an error instead of picking one. Failing
+loudly is the point.
+
+</details>
+
+**7.4** Why does the API behavior pass the viewer's `Host` header on (`AllViewer`), when the S3 origin must not get
+it?
+
+<details><summary>Answer</summary>
+
+Django checks `Host` against `ALLOWED_HOSTS`, and the CSRF check compares origins: with the viewer's host
+(`<id>.cloudfront.net`) both see the address the browser really used. Without it Django would see the NLB's internal
+name. S3 is different: it finds the bucket by the `Host` header, so it must get its own name (CloudFront sets it).
 
 </details>

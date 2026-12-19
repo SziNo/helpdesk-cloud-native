@@ -24,10 +24,11 @@ everything around it.
 ```text
   browser ── HTTPS ──► CloudFront (one domain, HTTPS)
                          │
-                         ├── /api/* ──► NLB ──► Envoy Gateway ──► backend pods ──► RDS PostgreSQL 18
-                         │              (the platform's)          (gunicorn :8080)   (private subnets)
-                         │              the HTTPRoute matches only requests with
-                         │              CloudFront's secret header
+                         ├── /api/* ──► VPC origin ──► internal NLB ──► Envoy Gateway (the platform's)
+                         │              (CloudFront inside the VPC;            │
+                         │              the NLB has no public address)         ▼
+                         │                                    backend pods ──► RDS PostgreSQL 18
+                         │                                    (gunicorn :8080)  (private subnets)
                          │
                          └── default ─► S3 bucket: index.html + assets/
                                         (private, Origin Access Control; a CloudFront Function
@@ -45,14 +46,14 @@ The frontend calls relative `/api/...` paths: one domain, no CORS, no API URL in
 
 Every step with its reasons and the rejected alternatives: [docs/project-notes.md](docs/project-notes.md).
 
-| Question                | Chosen                                                    | Instead of                                        |
-| ----------------------- | --------------------------------------------------------- | ------------------------------------------------- |
-| Deployment              | push: GitHub Actions applies the manifests                | GitOps (Argo CD): the next project shows that one |
-| Database                | Amazon RDS for PostgreSQL 18                              | PostgreSQL in the cluster (a StatefulSet)         |
-| Secrets in the cluster  | External Secrets Operator, from AWS Secrets Manager       | a Kubernetes Secret written by Terraform          |
-| Only through CloudFront | a secret header from CloudFront, matched by the HTTPRoute | a CloudFront VPC origin with an internal NLB      |
-| Manifests               | Kustomize (built into `kubectl`)                          | a Helm chart                                      |
-| Frontend                | S3 + CloudFront                                           | an nginx pod in the cluster                       |
+| Question                | Chosen                                                 | Instead of                                        |
+| ----------------------- | ------------------------------------------------------ | ------------------------------------------------- |
+| Deployment              | push: GitHub Actions applies the manifests             | GitOps (Argo CD): the next project shows that one |
+| Database                | Amazon RDS for PostgreSQL 18                           | PostgreSQL in the cluster (a StatefulSet)         |
+| Secrets in the cluster  | External Secrets Operator, from AWS Secrets Manager    | a Kubernetes Secret written by Terraform          |
+| Only through CloudFront | a CloudFront VPC origin to an internal NLB (phase C3b) | a public NLB + a secret header from CloudFront    |
+| Manifests               | Kustomize (built into `kubectl`)                       | a Helm chart                                      |
+| Frontend                | S3 + CloudFront                                        | an nginx pod in the cluster                       |
 
 ## Roadmap
 
@@ -65,7 +66,7 @@ Built **offline first** (phases B-G: code, checked by CI and local tools, no AWS
       observability on, GitOps off), the cost estimate, the repository variables, the caller workflow that pushes
       the backend image to ECR
 - [ ] **C. The project's AWS parts** (`terraform/app`): RDS, the frontend bucket, CloudFront with its function and
-      the secret origin header, the secrets (never in the Terraform state), the deploy roles; the lifecycle scripts
+      the VPC origin to the internal Gateway, the secrets (never in the Terraform state), the deploy roles; the lifecycle scripts
       and the CI learn the new root
 - [ ] **D. Secrets in the cluster:** the External Secrets Operator with a Pod Identity role that may read only this
       project's secrets
@@ -258,13 +259,9 @@ The application's history (MERN → Django, what changed and why): [docs/app-his
   but the user is not logged out. The frontend could log out on any 401 (an axios interceptor).
 - **The real client IP in AWS.** CloudFront's edge addresses are public, so with the default
   `TRUSTED_PROXY_CIDRS` (private ranges) the request log shows the CloudFront edge IP, not the
-  visitor. Options: add CloudFront's origin-facing ranges (the managed prefix list
-  `com.amazonaws.global.cloudfront.origin-facing`) to `TRUSTED_PROXY_CIDRS`, or read the
-  `CloudFront-Viewer-Address` header, but only after making sure the origin can be reached only
-  through CloudFront (otherwise it can be faked).
-- **Origin only through CloudFront.** The NLB is public: requests can skip CloudFront. A secret
-  header added by CloudFront and checked at the gateway, or a security group with the CloudFront
-  prefix list, would close this.
+  visitor. With the VPC origin (phase C3b) CloudFront connects from private addresses inside the VPC,
+  which the default `TRUSTED_PROXY_CIDRS` already trusts, and the NLB can be reached only through
+  CloudFront: to be checked in the live phase (H).
 - **Staff in the app.** Staff answer in the Django admin; there is no staff view in the React app.
 
 ## The platform underneath
