@@ -38,17 +38,17 @@ template's live tests: one session pays for the cluster once, and the problems s
 real deployment meets them. _Alternative:_ a live run after every phase: more sessions, the cluster paid many times,
 and the parts never tested together until the end.
 
-| Phase | What                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | Done when                                                                             |
-| ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| A     | the application, the local stack, the repository settings, the app's CI                                                                                                                                                                                                                                                                                                                                                                                                                                                               | 6 required checks green, 127 + 32 tests in CI                                         |
-| B     | B1 the tfvars of bootstrap, infra, platform · B2 `cost-estimate.sh` · B3 `github-setup.sh` again (variables) · B4 the caller workflow `app-backend.yml` → `ecr-push.yml`                                                                                                                                                                                                                                                                                                                                                              | the workflow passes `workflow-lint`; the estimate is known                            |
-| C     | `terraform/app`: C1 the root (state key, providers, reads the platform's VPC, subnets, cluster) · C2 RDS · C3 the bucket + CloudFront + function (C3a), the API through a VPC origin to the internal Gateway (C3b; first planned: a secret origin header) · C4 the secrets (Secrets Manager, write-only: not in the state) · C5 the IAM roles: C5a the frontend upload and the ESO's Pod Identity, C5b the backend deploy through CodeBuild in the VPC · C6 `apply-all.sh`, `teardown.sh`, `cost-estimate.sh`, the CI `validate` loop | `terraform validate` in CI; the teardown order written down                           |
-| D     | D1 the External Secrets Operator (Helm, in `terraform/app`) · D2 the `SecretStore` and the `ExternalSecret`                                                                                                                                                                                                                                                                                                                                                                                                                           | rendered and validated without a cluster                                              |
-| E     | `k8s/apps/helpdesk/` with Kustomize: namespace label, ConfigMap, ServiceAccount, migration Job, Deployment (probes, requests, security context), Service, HTTPRoute (path match; the header match was dropped in C3b), PodDisruptionBudget, HPA                                                                                                                                                                                                                                                                                       | `kubectl kustomize` + a schema check in CI (a new required check)                     |
-| F     | `deploy.yml`: F1 backend (image tag = commit SHA, migration Job, rollout, wait) · F2 frontend (build, S3 upload in the right order, invalidation) · F3 the `production` approval                                                                                                                                                                                                                                                                                                                                                      | `workflow-lint` green; the steps dry-run where possible                               |
-| G     | a Grafana dashboard from the app's logs (LogQL: requests, status codes, latency, errors), as a ConfigMap                                                                                                                                                                                                                                                                                                                                                                                                                              | the JSON loads in a local Grafana or is checked by its schema                         |
-| H     | live: H1 platform + app root · H2 the image push · H3 deploy · H4 the app in the browser, the admin · H5 the bypass test, the logs, the dashboard · H6 teardown · H7 the bill                                                                                                                                                                                                                                                                                                                                                         | everything works from the browser; nothing left after the teardown; the cost per hour |
-| I     | the findings here, the README final, the project in the template's table                                                                                                                                                                                                                                                                                                                                                                                                                                                              | merged                                                                                |
+| Phase | What                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | Done when                                                                             |
+| ----- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| A     | the application, the local stack, the repository settings, the app's CI                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | 6 required checks green, 127 + 32 tests in CI                                         |
+| B     | B1 the tfvars of bootstrap, infra, platform · B2 `cost-estimate.sh` · B3 `github-setup.sh` again (variables) · B4 the caller workflow `app-backend.yml` → `ecr-push.yml`                                                                                                                                                                                                                                                                                                                                                                                                                | the workflow passes `workflow-lint`; the estimate is known                            |
+| C     | `terraform/app`: C1 the root (state key, providers, reads the platform's VPC, subnets, cluster) · C2 RDS · C3 the bucket + CloudFront + function (C3a), the API through a VPC origin to the internal Gateway (C3b; first planned: a secret origin header) · C4 the secrets (Secrets Manager, write-only: not in the state) · C5 the IAM roles: C5a the frontend upload and the ESO's Pod Identity, C5b the backend deploy through CodeBuild in the VPC · C6 `apply-all.sh`, `teardown.sh`, `smoke-test.sh` (`cost-estimate.sh` and the CI `validate` loop came earlier, with C2 and C1) | `terraform validate` in CI; the teardown order written down                           |
+| D     | D1 the External Secrets Operator (Helm, in `terraform/app`) · D2 the `SecretStore` and the `ExternalSecret`                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | rendered and validated without a cluster                                              |
+| E     | `k8s/apps/helpdesk/` with Kustomize: namespace label, ConfigMap, ServiceAccount, migration Job, Deployment (probes, requests, security context), Service, HTTPRoute (path match; the header match was dropped in C3b), PodDisruptionBudget, HPA                                                                                                                                                                                                                                                                                                                                         | `kubectl kustomize` + a schema check in CI (a new required check)                     |
+| F     | `deploy.yml`: F1 backend (image tag = commit SHA, migration Job, rollout, wait) · F2 frontend (build, S3 upload in the right order, invalidation) · F3 the `production` approval                                                                                                                                                                                                                                                                                                                                                                                                        | `workflow-lint` green; the steps dry-run where possible                               |
+| G     | a Grafana dashboard from the app's logs (LogQL: requests, status codes, latency, errors), as a ConfigMap                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | the JSON loads in a local Grafana or is checked by its schema                         |
+| H     | live: H1 platform + app root · H2 the image push · H3 deploy · H4 the app in the browser, the admin · H5 the bypass test, the logs, the dashboard · H6 teardown · H7 the bill                                                                                                                                                                                                                                                                                                                                                                                                           | everything works from the browser; nothing left after the teardown; the cost per hour |
+| I     | the findings here, the README final, the project in the template's table                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | merged                                                                                |
 
 ## Starting point
 
@@ -2387,4 +2387,462 @@ output "deploy_project_name" {
 # The cluster's minor version (infra: kubernetes_version), its newest patch:
 #   curl -fsSL https://dl.k8s.io/release/stable-1.37.txt
 kubectl_version = "v1.37.0"
+```
+
+## Phase C6: the lifecycle scripts learn the app root
+
+Until now `terraform/app` existed only as code: nothing built it, nothing destroyed it. C6 teaches the template's
+scripts about it. It is the step where the order of everything matters most, so this section explains the reasoning
+first, then every change with its code.
+
+### The principle: data dependencies decide the order
+
+Terraform orders resources **inside** a root by their references. **Between** roots there is no such graph: the
+scripts are the graph. The rule for writing them:
+
+- **Build:** a root comes after every root whose resources it **reads**. The app root reads the cluster
+  (`data "aws_eks_cluster"`), the Gateway's NLB (`data "aws_lb"`), the GitHub OIDC provider and, through the cluster,
+  the VPC and the subnets. So: bootstrap → infra → platform → **app**.
+- **Destroy:** the exact reverse, for two reasons. (1) A data source is read during the destroy's plan too: if what
+  it reads is gone, the destroy cannot even start. (2) What the root built **on** the others blocks their deletion:
+  RDS and the VPC origin's network interfaces sit in the VPC, so the VPC cannot be deleted while they exist. So:
+  **app** → platform → infra → bootstrap.
+
+| What the app root uses     | Made by                      | If the app root's destroy came later                                                |
+| -------------------------- | ---------------------------- | ----------------------------------------------------------------------------------- |
+| the cluster (`data`)       | infra                        | `aws_eks_cluster` not found: the destroy cannot plan                                |
+| the Gateway's NLB (`data`) | the LB controller (platform) | `aws_lb` not found: the destroy cannot plan; the VPC origin points at nothing       |
+| the private subnets        | infra                        | RDS and the CodeBuild/VPC origin network interfaces block the subnet and VPC delete |
+| the cluster security group | EKS (infra)                  | our ingress rule on it would be deleted with the group: harmless, but out of order  |
+| access entry, Pod Identity | (in the cluster, infra)      | deleted with the cluster: harmless, but the app root's state would still list them  |
+
+### The decisions
+
+| Decision                                     | Chosen                                                                                                                                                             | Rejected, and why                                                                                                                                                                      |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Where the app root is built                  | in `apply-all.sh`, as step 5, after the platform                                                                                                                   | a separate `app-apply.sh`: two scripts to run in the right order by hand, and the teardown would still need to know about it                                                           |
+| When the scripts include it                  | only if `terraform/app/terraform.tfvars` exists (`with_app`, decided once at the start)                                                                            | always: the scripts would stop being usable for the platform alone (the template's case); a command-line flag: easy to forget in the teardown, and then RDS blocks the VPC             |
+| When its settings are checked                | at the start, before anything is built                                                                                                                             | at step 5: a wrong value would be found after ~30 minutes of infra and platform                                                                                                        |
+| What is checked                              | the same `project_name`, `owner`, `region` as the others; the same GitHub subject as infra; the Gateway `internal`; `kubectl_version` matching the cluster's minor | nothing: each mismatch fails late and unclearly (a refused token in phase F, a VPC origin error, a kubectl that does not fit)                                                          |
+| The app root's state                         | the same bucket, its own key, `backend.hcl` written by the script like for infra and platform                                                                      | a hand-written `backend.hcl`: the bucket name has the account ID in it, and a typo sends the state elsewhere                                                                           |
+| Where its destroy goes                       | step **1b**: right after CI is switched off, before anything in the cluster is touched                                                                             | after the namespaces (step 2): no gain; after the Gateway (step 4): the NLB the VPC origin uses would be gone; after the platform: the data source fails                               |
+| Step numbering                               | `1b`, the old numbers kept                                                                                                                                         | renumbering 2-10: the template's notes and guides refer to "step 2", "step 6"; the same numbers in both repositories are easier to compare                                             |
+| The state bucket lookup                      | moved before step 1b (it was in step 5)                                                                                                                            | a second lookup: the same check twice                                                                                                                                                  |
+| The cluster is gone, the app state is not    | stop with an error that points here                                                                                                                                | `terraform destroy -refresh=false`: data sources are read anyway; deleting the state file: RDS and CloudFront would stay and cost money, unseen by any script                          |
+| The final report                             | RDS instances and CloudFront distributions by their names                                                                                                          | only the tagging API: it lists deleted resources for up to an hour, and CloudFront is a global service (its tags are not in the region's list)                                         |
+| The smoke test's traffic check               | from a short-lived pod when the Gateway is internal                                                                                                                | skipping the test for internal Gateways: the most important check of the platform would be gone; a port-forward: it skips the NLB, the part being tested                               |
+| How the scripts know the Gateway is internal | `gateway_scheme`: the annotation on Envoy's Service, read with kubectl                                                                                             | the DNS name (`internal-...`): not every load balancer type names it so; the platform tfvars: the smoke test needs only kubectl, and the cluster has the setting the NLB was made with |
+
+### What it costs in time
+
+| Run            | Before (platform only) | Now (with the app root)                                                             |
+| -------------- | ---------------------- | ----------------------------------------------------------------------------------- |
+| `apply-all.sh` | ~35-40 minutes         | ~60-70: RDS ~10, the CloudFront distribution and its VPC origin 10-15, in parallel  |
+| `teardown.sh`  | ~20-25 minutes         | ~45-55: the VPC origin and the distribution are disabled everywhere before deletion |
+
+### When the app root cannot be destroyed
+
+The only way to get there: the cluster was deleted while the app root still had resources (an interrupted teardown
+run by hand in another order, or infra destroyed directly). `teardown.sh` stops at step 1b with an error. The way
+out, in this order:
+
+1. Build the platform again (`./scripts/apply-all.sh`, answer `no` at the app root's plan): the data sources find a
+   cluster and an NLB again (new ones, but the destroy only needs them to exist).
+2. Run `./scripts/teardown.sh` again: step 1b destroys the app root normally.
+
+Not deleting the app's state file by hand: RDS, CloudFront and the secrets would stay, cost money, and no script would
+know about them any more.
+
+### The changes, one by one
+
+**`apply-all.sh`, the switch:** decided once, at the top; every later step asks `$with_app`:
+
+```bash
+APP="$TF_DIR/app"
+# The project's own root takes part only when it is configured. Decided once, here: every later step asks $with_app.
+with_app=false
+[ -f "$APP/terraform.tfvars" ] && with_app=true
+```
+
+**`apply-all.sh`, the early checks:** before the confirmation, so a wrong value costs nothing. The `kubectl_version`
+check is a warning only: Kubernetes supports kubectl one minor version away from the cluster, so a mismatch may
+still work:
+
+```bash
+if [ "$with_app" = true ]; then
+  [ "$(tfvar "$APP/terraform.tfvars" github_oidc_subject_prefix)" = "$oidc_prefix" ] \
+    || fail "github_oidc_subject_prefix differs in terraform/app and terraform/infra: ..."
+  grep -Eq '^[[:space:]]*scheme[[:space:]]*=[[:space:]]*"internal"' "$PLATFORM/terraform.tfvars" \
+    || fail "the app needs the platform's Gateway internal: ..."
+  k8s_minor=$(tfvar "$INFRA/terraform.tfvars" kubernetes_version)
+  kubectl_version=$(tfvar "$APP/terraform.tfvars" kubectl_version)
+  [[ "$kubectl_version" == "v$k8s_minor."* ]] || warn "kubectl_version ... is not a $k8s_minor patch: ..."
+fi
+```
+
+**`apply-all.sh`, step 5:** after the platform, and after the Gateway is `Programmed` (that is when the NLB exists,
+which `data "aws_lb"` looks for). `tf_apply` is the same plan → show → confirm → apply as for every other root:
+
+```bash
+if [ "$with_app" = true ]; then
+  app_cluster=$(tfvar "$APP/terraform.tfvars" cluster_name)
+  [ "$app_cluster" = "$cluster" ] || fail "cluster_name in terraform/app/terraform.tfvars ... differs ..."
+  tf_apply app
+fi
+```
+
+**`teardown.sh`, step 1b:** the bucket lookup moved up (every destroy needs it); the state is checked before anything
+is destroyed; the error for the one bad case:
+
+```bash
+app_has_state=false
+if [ -f "$TF_DIR/app/backend.hcl" ] && [ "$bucket_exists" = true ]; then
+  tf app init -input=false -reconfigure -backend-config=backend.hcl > /dev/null
+  [ -n "$(tf app state list 2> /dev/null)" ] && app_has_state=true
+fi
+if [ "$app_has_state" = true ]; then
+  [ "$cluster_exists" = true ] || fail "terraform/app still has resources, but the cluster is gone: ..."
+  tf app destroy -input=false -auto-approve
+fi
+```
+
+**`lib/common.sh`, `gateway_scheme`:** Envoy Gateway labels the Service it makes with the Gateway's name; the
+platform's EnvoyProxy puts the scheme annotation on it. The dots in the annotation's name are escaped in JSONPath:
+
+```bash
+gateway_scheme() {
+  kubectl -n envoy-gateway-system get services -l "gateway.envoyproxy.io/owning-gateway-name=$1" \
+    -o jsonpath='{.items[0].metadata.annotations.service\.beta\.kubernetes\.io/aws-load-balancer-scheme}'
+}
+```
+
+**`smoke-test.sh`, test 1 from a pod:** the request goes the same way as the real traffic (NLB → Envoy → pod), only
+from inside the VPC. busybox's `wget -S` prints the response headers; `awk` takes the status code from the
+`HTTP/1.1 200 OK` line, so the result is the same three digits as `curl -w '%{http_code}'`:
+
+```bash
+kubectl -n "$NS" run "probe-$RANDOM" --image="$IMAGE_TOOLS" --restart=Never --rm -i --quiet \
+  -- wget -S -q -O /dev/null --header "Host: $HOST" "http://$address/" 2>&1 \
+  | awk '/HTTP\// { code = $2 } END { print code }' || true
+```
+
+**Checked before the commit:** `bash -n` and `shellcheck -x` on all four files: clean. The tfvars checks were tried on
+scratch copies of the tfvars. The scripts' real test is the live phase (H).
+
+**The template's guides** (`docs/guides/scripts/`) describe the template's version of these scripts, without the app
+root. They stay as they are: this section is the reference for what this project changed.
+
+### The code, with its comments: the whole diff
+
+The complete changes, as `diff -u` (lines with `-` were removed, lines with `+` added, the rest is context).
+
+`scripts/apply-all.sh`
+
+```diff
+--- before
++++ after
+@@ -1,10 +1,12 @@
+ #!/usr/bin/env bash
+ # ==========================================================================================
+-# Build the whole environment: bootstrap -> infra -> (GitHub CI) -> platform.
++# Build the whole environment: bootstrap -> infra -> (GitHub CI) -> platform -> app.
++# app (terraform/app: the project's own AWS parts) only if terraform/app/terraform.tfvars exists: without it the
++# script builds the platform alone, like the template's.
+ # Every root: plan to a file, you see it, you approve it, exactly that plan is applied (no auto-approve).
+ # Safe to run again: Terraform does not create what already exists, so after a failure just start it again.
+ # Needs: terraform, aws (logged in), kubectl, helm, jq, curl, git; gh only for the CI step.
+-# Before: terraform.tfvars in all three roots (from the *.example files), scripts/github-setup.sh once.
++# Before: terraform.tfvars in the roots (from the *.example files), scripts/github-setup.sh once.
+ #
+ # Usage:  ./scripts/apply-all.sh
+ # Then:   ./scripts/smoke-test.sh     and at the end     ./scripts/teardown.sh
+@@ -14,6 +16,10 @@
+ BOOTSTRAP="$TF_DIR/bootstrap"
+ INFRA="$TF_DIR/infra"
+ PLATFORM="$TF_DIR/platform"
++APP="$TF_DIR/app"
++# The project's own root takes part only when it is configured. Decided once, here: every later step asks $with_app.
++with_app=false
++[ -f "$APP/terraform.tfvars" ] && with_app=true
+
+ # ---------- 0. Preconditions: everything that would otherwise fail in the middle of a 20-minute apply ----------
+ log "Checks"
+@@ -28,13 +34,20 @@
+ project=$(tfvar "$BOOTSTRAP/terraform.tfvars" project_name)
+ owner=$(tfvar "$BOOTSTRAP/terraform.tfvars" owner)
+ region=$(tfvar "$BOOTSTRAP/terraform.tfvars" region)
+-for dir in "$INFRA" "$PLATFORM"; do
++roots_to_compare=("$INFRA" "$PLATFORM")
++[ "$with_app" = true ] && roots_to_compare+=("$APP")
++for dir in "${roots_to_compare[@]}"; do
+   for name in project_name owner region; do
+     [ "$(tfvar "$dir/terraform.tfvars" "$name")" = "$(tfvar "$BOOTSTRAP/terraform.tfvars" "$name")" ] \
+       || fail "$name differs in $dir/terraform.tfvars and terraform/bootstrap/terraform.tfvars"
+   done
+ done
+ info "project: $project, owner: $owner, region: $region"
++if [ "$with_app" = true ]; then
++  info "the project's own root (terraform/app) is configured: it is built after the platform"
++else
++  info "no terraform/app/terraform.tfvars: the platform only"
++fi
+
+ # Without an access entry for you, kubectl gets 401 after the apply (md 7). SSO session ARNs look
+ # different from the role ARN in the tfvars, so only a warning.
+@@ -67,6 +80,21 @@
+   info "gh is not available: github_oidc_subject_prefix is not compared with GitHub"
+ fi
+
++# The app root's settings that must agree with the other roots. Checked now, not after a 20-minute infra apply.
++if [ "$with_app" = true ]; then
++  # The deploy roles trust the same GitHub subject as the CI roles of infra
++  [ "$(tfvar "$APP/terraform.tfvars" github_oidc_subject_prefix)" = "$oidc_prefix" ] \
++    || fail "github_oidc_subject_prefix differs in terraform/app and terraform/infra: the deploy roles would refuse GitHub's tokens"
++  # CloudFront reaches the API through a VPC origin: that needs an INTERNAL load balancer (notes: phase C3b)
++  grep -Eq '^[[:space:]]*scheme[[:space:]]*=[[:space:]]*"internal"' "$PLATFORM/terraform.tfvars" \
++    || fail "the app needs the platform's Gateway internal: set gateway.scheme = \"internal\" in terraform/platform/terraform.tfvars"
++  # kubectl in the deploy build: within one minor version of the cluster (Kubernetes' version skew policy)
++  k8s_minor=$(tfvar "$INFRA/terraform.tfvars" kubernetes_version)
++  kubectl_version=$(tfvar "$APP/terraform.tfvars" kubectl_version)
++  [[ "$kubectl_version" == "v$k8s_minor."* ]] \
++    || warn "kubectl_version $kubectl_version (terraform/app) is not a $k8s_minor patch: the deploy build may not fit the cluster"
++fi
++
+ # Elastic IPs: one per NAT gateway, and the quota (5 per region by default) is shared by the whole AWS account.
+ # Ours (tag Project) do not count: on a re-run they already exist.
+ nat_count=$(tfvar_raw "$INFRA/terraform.tfvars" az_count)
+@@ -115,8 +143,10 @@
+ bucket=$(tf bootstrap output -raw state_bucket_name)
+
+ # ---------- Switch infra and platform to the remote state ----------
+-log "Remote state for infra and platform (bucket from the bootstrap output)"
+-for root in infra platform; do
++remote_roots=(infra platform)
++[ "$with_app" = true ] && remote_roots+=(app)
++log "Remote state for ${remote_roots[*]} (bucket from the bootstrap output)"
++for root in "${remote_roots[@]}"; do
+   dir="$TF_DIR/$root"
+   if [ -f "$dir/backend_override.tf" ]; then
+     # Local mode is for plans only. If something was APPLIED in it, deleting the override would lose
+@@ -169,14 +199,31 @@
+ kubectl -n gateway wait "gateway/$gateway" --for=condition=Programmed --timeout=10m
+ address=$(kubectl -n gateway get gateway "$gateway" -o jsonpath='{.status.addresses[0].value}')
+
+-# ---------- 5. Summary ----------
++# ---------- 5. app: the project's own AWS parts (only with terraform/app/terraform.tfvars) ----------
++# After the platform, because it READS what the platform made: the cluster (data "aws_eks_cluster") and the
++# Gateway's NLB (data "aws_lb", by the LB controller's tags). The NLB exists once the Gateway is Programmed.
++if [ "$with_app" = true ]; then
++  app_cluster=$(tfvar "$APP/terraform.tfvars" cluster_name)
++  [ "$app_cluster" = "$cluster" ] \
++    || fail "cluster_name in terraform/app/terraform.tfvars ($app_cluster) differs from the infra output ($cluster)"
++  info "the app root takes 20-30 minutes: RDS ~10, the CloudFront distribution and its VPC origin 10-15"
++  tf_apply app
++  info "elapsed: $(elapsed)"
++fi
++
++# ---------- 6. Summary ----------
+ log "Done in $(elapsed)"
+ kubectl get nodes -o wide
+ echo
+ echo "Pods that are not Running / Completed (should be empty):"
+ kubectl get pods -A --field-selector=status.phase!=Running,status.phase!=Succeeded
+ echo
+-info "Gateway '$gateway': http://$address  (DNS of a new NLB can take a few minutes)"
++if [ "$(gateway_scheme "$gateway")" = "internal" ]; then
++  # An internal NLB has private addresses only: it answers only inside the VPC (the smoke test calls it from a pod)
++  info "Gateway '$gateway': http://$address  (internal: reachable only inside the VPC)"
++else
++  info "Gateway '$gateway': http://$address  (DNS of a new NLB can take a few minutes)"
++fi
+ # The optional stacks have no public endpoint: how to reach them (the commands are Terraform outputs)
+ if [ "$(tfvar_raw "$PLATFORM/terraform.tfvars" enable_observability)" = "true" ]; then
+   info "Grafana: $(tf platform output -raw grafana_port_forward)   (user admin, password: terraform -chdir=terraform/platform output -raw grafana_admin_password)"
+@@ -184,4 +231,8 @@
+ if [ "$(tfvar_raw "$PLATFORM/terraform.tfvars" enable_gitops)" = "true" ]; then
+   info "Argo CD: $(tf platform output -raw argocd_port_forward)   (user admin, password: $(tf platform output -raw argocd_admin_password_command))"
+ fi
++if [ "$with_app" = true ]; then
++  info "The app: $(tf app output -raw frontend_url)   (empty until the first deploy, phase F)"
++  info "Django admin password: aws secretsmanager get-secret-value --secret-id $(tf app output -raw app_secret_name) --query SecretString --output text | jq -r .DJANGO_SUPERUSER_PASSWORD"
++fi
+ info "Next: ./scripts/smoke-test.sh, and at the end ./scripts/teardown.sh"
+```
+
+`scripts/teardown.sh`
+
+```diff
+--- before
++++ after
+@@ -4,6 +4,9 @@
+ # The order matters: what a controller created must be deleted while that controller still runs.
+ #
+ #   1. GitHub CI off (CI_AWS_ENABLED=false, secrets deleted)
++#  1b. terraform destroy app           -> (if the project's root has a state) the project's AWS parts FIRST, while
++#                                          what they read still exists: the cluster, the Gateway's NLB (the VPC
++#                                          origin), the VPC (RDS). The reverse of the build order. ~20-30 minutes
+ #   2. Argo CD applications deleted     -> (if GitOps is on) Argo CD deletes what it deployed, and cannot recreate it
+ #      project namespaces deleted       -> PVCs (EBS CSI deletes the volumes), LoadBalancer Services
+ #                                          and routes (the LB controller deletes the load balancers)
+@@ -16,9 +19,11 @@
+ #   7. terraform destroy infra
+ #   8. bootstrap: prevent_destroy switched off by a temporary override file, then destroy (bucket emptied)
+ #   9. local: kubeconfig entry removed, backend_override.tf copied back (local mode again, backend.hcl stays)
++#      (infra, platform, and app if it has one)
+ #  10. report: what still costs money (instances, volumes, NAT gateways, Elastic IPs, load balancers)
+ #
+-# ONE confirmation at the start (type the project name), then it runs on its own (~20-25 minutes).
++# ONE confirmation at the start (type the project name), then it runs on its own (~20-25 minutes; with the
++# app root ~45-55: CloudFront with a VPC origin and RDS are slow to delete).
+ # Safe to run again after a failure: every step skips what is already gone.
+ #
+ # Usage:  ./scripts/teardown.sh
+@@ -75,6 +80,34 @@
+ cluster_exists=false
+ aws eks describe-cluster --name "$cluster" --region "$region" > /dev/null 2>&1 && cluster_exists=true
+
++# The state bucket: every destroy below needs it (the app root's state too). Looked up once, here.
++bucket_exists=false
++if [ -f "$TF_DIR/infra/backend.hcl" ]; then
++  bucket=$(tfvar "$TF_DIR/infra/backend.hcl" bucket)
++  aws s3api head-bucket --bucket "$bucket" > /dev/null 2>&1 && bucket_exists=true
++fi
++
++# ---------- 1b. app: the project's own AWS parts, before anything they read is deleted ----------
++# The app root READS the cluster, the Gateway's NLB and the VPC (data sources), and builds on them: RDS in the
++# private subnets, a CloudFront VPC origin on the NLB, an ingress rule on the cluster security group, an access
++# entry and a Pod Identity association in the cluster. So it goes first:
++#   - its data sources must still find the cluster and the NLB, or its destroy cannot even plan;
++#   - RDS and the CloudFront VPC origin's network interfaces would block the VPC delete (step 7);
++#   - a VPC origin pointing at a deleted NLB is a CloudFront error we never want to debug.
++app_has_state=false
++if [ -f "$TF_DIR/app/backend.hcl" ] && [ "$bucket_exists" = true ]; then
++  tf app init -input=false -reconfigure -backend-config=backend.hcl > /dev/null
++  [ -n "$(tf app state list 2> /dev/null)" ] && app_has_state=true
++fi
++if [ "$app_has_state" = true ]; then
++  [ "$cluster_exists" = true ] \
++    || fail "terraform/app still has resources, but the cluster is gone: its data sources cannot plan a destroy. Notes: phase C6, \"When the app root cannot be destroyed\""
++  log "1b. terraform destroy: app (RDS, CloudFront and its VPC origin, secrets, roles: ~20-30 minutes)"
++  tf app destroy -input=false -auto-approve
++else
++  log "1b. app: no state (or no app root), skipped"
++fi
++
+ if [ "$cluster_exists" = true ]; then
+   aws eks update-kubeconfig --name "$cluster" --region "$region" --alias "$cluster" > /dev/null
+
+@@ -148,12 +181,6 @@
+ done
+
+ # ---------- 5. platform ----------
+-bucket_exists=false
+-if [ -f "$TF_DIR/infra/backend.hcl" ]; then
+-  bucket=$(tfvar "$TF_DIR/infra/backend.hcl" bucket)
+-  aws s3api head-bucket --bucket "$bucket" > /dev/null 2>&1 && bucket_exists=true
+-fi
+-
+ if [ "$cluster_exists" = true ] && [ "$bucket_exists" = true ]; then
+   log "5. terraform destroy: platform"
+   tf platform init -input=false -reconfigure -backend-config=backend.hcl > /dev/null
+@@ -237,10 +264,11 @@
+ kubectl config delete-cluster "$cluster_arn" > /dev/null 2>&1 || true
+ kubectl config delete-user "$cluster_arn" > /dev/null 2>&1 || true
+ info "kubeconfig entries of $cluster removed"
+-for root in infra platform; do
++for root in infra platform app; do
++  [ -f "$TF_DIR/$root/backend_override.tf.example" ] || continue # app: only in a project repository
+   cp "$TF_DIR/$root/backend_override.tf.example" "$TF_DIR/$root/backend_override.tf"
+ done
+-info "backend_override.tf copied back in infra and platform: local mode (plans only)."
++info "backend_override.tf copied back (infra, platform, app if it exists): local mode (plans only)."
+ info "backend.hcl stays: the bucket name is deterministic, the next apply-all.sh creates the same bucket."
+ info "Before a local plan: terraform init -reconfigure (in terraform/infra or terraform/platform)."
+
+@@ -267,6 +295,11 @@
+   --query 'Addresses[].AllocationId' --output text)"
+ report "load balancers" "$(lbc_load_balancers)"
+ report "EKS cluster" "$(aws eks list-clusters --region "$region" --query "clusters[?@=='$cluster']" --output text)"
++# The app root's slow and expensive parts, by their names (terraform/app: <project>-db, "<project>: ..." comment)
++report "RDS instances" "$(aws rds describe-db-instances --region "$region" \
++  --query "DBInstances[?starts_with(DBInstanceIdentifier, '$project-')].DBInstanceIdentifier" --output text)"
++report "CloudFront distributions" "$(aws cloudfront list-distributions \
++  --query "DistributionList.Items[?starts_with(Comment, '$project:')].Id" --output text)"
+ [ "$leftovers" = 0 ] && info "nothing that costs money"
+
+ # The cost guardian's own resources (Component=cost-guardian) are left out: they stay on purpose
+```
+
+`scripts/smoke-test.sh`
+
+```diff
+--- before
++++ after
+@@ -3,7 +3,8 @@
+ # Does the platform work? A test without any project, after ./scripts/apply-all.sh.
+ # Everything is created in temporary namespaces and deleted at the end (also after a failure).
+ #
+-#   1. traffic:   HTTPRoute -> public Gateway -> Envoy -> NLB (LB controller) -> pod       (md 13.5)
++#   1. traffic:   HTTPRoute -> Gateway -> Envoy -> NLB (LB controller) -> pod              (md 13.5)
++#                 a public NLB is called from here; an INTERNAL one (no public address) from a pod in the cluster
+ #   2. isolation: a namespace WITHOUT gateway-access=true cannot attach a route            (md 13.6)
+ #   3. storage:   PVC -> gp3 StorageClass -> EBS CSI driver (its Pod Identity role) -> pod (md 9.6)
+ #   4. Karpenter: a pod that may only run on a Karpenter node -> a new EC2 node           (md 13.4)
+@@ -63,7 +64,23 @@
+ kubectl create namespace "$NS_DENIED"
+
+ # ---------- 1. Traffic through the Gateway ----------
+-log "1. Traffic: http://$address with Host: $HOST"
++# An internal NLB has only private addresses: this laptop cannot reach it. Then the request is sent from a
++# short-lived pod inside the VPC instead (lib/common.sh: gateway_scheme reads the setting from the cluster).
++scheme=$(gateway_scheme "$gateway")
++gateway_http_code() {
++  if [ "$scheme" = "internal" ]; then
++    # busybox wget: -S prints the response headers (to stderr), the status line is "HTTP/1.1 200 OK"
++    kubectl -n "$NS" run "probe-$RANDOM" --image="$IMAGE_TOOLS" --restart=Never --rm -i --quiet \
++      -- wget -S -q -O /dev/null --header "Host: $HOST" "http://$address/" 2>&1 \
++      | awk '/HTTP\// { code = $2 } END { print code }' || true
++  else
++    curl -s -o /dev/null -w '%{http_code}' -H "Host: $HOST" "http://$address/" || true
++  fi
++}
++
++where="from here"
++[ "$scheme" = "internal" ] && where="from a pod (internal NLB)"
++log "1. Traffic: http://$address with Host: $HOST, $where"
+ kubectl apply -n "$NS" -f - << EOF2
+ apiVersion: apps/v1
+ kind: Deployment
+@@ -100,7 +117,7 @@
+
+ code=""
+ for _ in $(seq 1 30); do # up to 5 minutes: route config, NLB targets, DNS
+-  code=$(curl -s -o /dev/null -w '%{http_code}' -H "Host: $HOST" "http://$address/" || true)
++  code=$(gateway_http_code)
+   [ "$code" = "200" ] && break
+   sleep 10
+ done
+```
+
+`scripts/lib/common.sh`
+
+```diff
+--- before
++++ after
+@@ -105,4 +105,13 @@
+     warn "the CI copy of terraform/infra/terraform.tfvars is OUTDATED: CI plans with the old values."
+     warn "Update it when you are ready: ./scripts/github-ci-secrets.sh"
+   fi
+-}
+\ No newline at end of file
++}
++
++# ---------- The Gateway's load balancer ----------
++# gateway_scheme <gateway>: "internet-facing" or "internal", read from the annotation on the LoadBalancer Service
++# that Envoy Gateway made for this Gateway (the platform's EnvoyProxy sets it from gateway.scheme in the tfvars).
++# Asked from the cluster, not guessed from the DNS name: the cluster has the setting the NLB was made with.
++gateway_scheme() {
++  kubectl -n envoy-gateway-system get services -l "gateway.envoyproxy.io/owning-gateway-name=$1" \
++    -o jsonpath='{.items[0].metadata.annotations.service\.beta\.kubernetes\.io/aws-load-balancer-scheme}'
++}
 ```

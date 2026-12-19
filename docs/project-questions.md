@@ -20,6 +20,7 @@ The platform's questions (the cluster, Karpenter, the Gateway, Argo CD...) are i
 8. [Phase C4: the app's secrets (write-only)](#8-phase-c4-the-apps-secrets-write-only)
 9. [Phase C5a: the roles (frontend upload, External Secrets)](#9-phase-c5a-the-roles-frontend-upload-external-secrets)
 10. [Phase C5b: the backend deploy through CodeBuild](#10-phase-c5b-the-backend-deploy-through-codebuild)
+11. [Phase C6: the lifecycle scripts learn the app root](#11-phase-c6-the-lifecycle-scripts-learn-the-app-root)
 
 ---
 
@@ -379,5 +380,58 @@ reach the API?
 
 Everything that trusts the cluster security group would then trust the build too: the database's rule (C2) lets in
 that group, so the build could connect to PostgreSQL. Its own group reaches only what is opened for it: the API, on 443.
+
+</details>
+
+## 11. Phase C6: the lifecycle scripts learn the app root
+
+Notes: "Phase C6: the lifecycle scripts learn the app root"
+
+**11.1** Why is the app root built after the platform, and destroyed before it?
+
+<details><summary>Answer</summary>
+
+It reads what the others made: the cluster, the Gateway's NLB, the subnets (data sources). Build: everything it reads
+must exist first. Destroy: its data sources are read during the destroy's plan too, so they must still find the
+cluster and the NLB; and what it built (RDS, the VPC origin's network interfaces) sits in the VPC and would block the
+VPC delete. Build and destroy orders are each other's reverse.
+
+</details>
+
+**11.2** Why does the teardown's new step get the number 1b instead of renumbering the steps?
+
+<details><summary>Answer</summary>
+
+The template's notes and guides refer to the steps by number ("step 2", "step 6"). With the old numbers kept, the two
+repositories' scripts and documents can still be compared line by line.
+
+</details>
+
+**11.3** The cluster is gone, but the app root still has resources. Why not just delete its state file?
+
+<details><summary>Answer</summary>
+
+The resources would stay in AWS (RDS, CloudFront, the secrets) and cost money, while no script knows about them any
+more. The way out: build the platform again (a cluster and an NLB exist again for the data sources), then run the
+teardown: step 1b destroys the app root normally.
+
+</details>
+
+**11.4** How does the smoke test know that the Gateway is internal, and why not from the NLB's DNS name?
+
+<details><summary>Answer</summary>
+
+It reads the scheme annotation from the LoadBalancer Service that Envoy Gateway made for the Gateway
+(`gateway_scheme` in `lib/common.sh`): the cluster has the exact setting the NLB was created with. A DNS name
+convention is a guess, and not every load balancer type follows it.
+
+</details>
+
+**11.5** Why are the app root's settings checked at the start of `apply-all.sh`, not at step 5?
+
+<details><summary>Answer</summary>
+
+Step 5 comes after ~30 minutes of infra and platform. A wrong value found there costs that time (and money); found at
+the start it costs nothing, because nothing has been built yet. Fail fast, before the expensive part.
 
 </details>

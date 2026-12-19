@@ -3,7 +3,8 @@
 # Does the platform work? A test without any project, after ./scripts/apply-all.sh.
 # Everything is created in temporary namespaces and deleted at the end (also after a failure).
 #
-#   1. traffic:   HTTPRoute -> public Gateway -> Envoy -> NLB (LB controller) -> pod       (md 13.5)
+#   1. traffic:   HTTPRoute -> Gateway -> Envoy -> NLB (LB controller) -> pod              (md 13.5)
+#                 a public NLB is called from here; an INTERNAL one (no public address) from a pod in the cluster
 #   2. isolation: a namespace WITHOUT gateway-access=true cannot attach a route            (md 13.6)
 #   3. storage:   PVC -> gp3 StorageClass -> EBS CSI driver (its Pod Identity role) -> pod (md 9.6)
 #   4. Karpenter: a pod that may only run on a Karpenter node -> a new EC2 node           (md 13.4)
@@ -63,7 +64,23 @@ kubectl label namespace "$NS" gateway-access=true
 kubectl create namespace "$NS_DENIED"
 
 # ---------- 1. Traffic through the Gateway ----------
-log "1. Traffic: http://$address with Host: $HOST"
+# An internal NLB has only private addresses: this laptop cannot reach it. Then the request is sent from a
+# short-lived pod inside the VPC instead (lib/common.sh: gateway_scheme reads the setting from the cluster).
+scheme=$(gateway_scheme "$gateway")
+gateway_http_code() {
+  if [ "$scheme" = "internal" ]; then
+    # busybox wget: -S prints the response headers (to stderr), the status line is "HTTP/1.1 200 OK"
+    kubectl -n "$NS" run "probe-$RANDOM" --image="$IMAGE_TOOLS" --restart=Never --rm -i --quiet \
+      -- wget -S -q -O /dev/null --header "Host: $HOST" "http://$address/" 2>&1 \
+      | awk '/HTTP\// { code = $2 } END { print code }' || true
+  else
+    curl -s -o /dev/null -w '%{http_code}' -H "Host: $HOST" "http://$address/" || true
+  fi
+}
+
+where="from here"
+[ "$scheme" = "internal" ] && where="from a pod (internal NLB)"
+log "1. Traffic: http://$address with Host: $HOST, $where"
 kubectl apply -n "$NS" -f - << EOF2
 apiVersion: apps/v1
 kind: Deployment
@@ -100,7 +117,7 @@ kubectl -n "$NS" rollout status deployment/web --timeout=5m
 
 code=""
 for _ in $(seq 1 30); do # up to 5 minutes: route config, NLB targets, DNS
-  code=$(curl -s -o /dev/null -w '%{http_code}' -H "Host: $HOST" "http://$address/" || true)
+  code=$(gateway_http_code)
   [ "$code" = "200" ] && break
   sleep 10
 done
