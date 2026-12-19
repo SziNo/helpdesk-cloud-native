@@ -37,17 +37,17 @@ template's live tests: one session pays for the cluster once, and the problems s
 real deployment meets them. _Alternative:_ a live run after every phase: more sessions, the cluster paid many times,
 and the parts never tested together until the end.
 
-| Phase | What                                                                                                                                                                                                                                                                                                                                                                                  | Done when                                                                             |
-| ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| A     | the application, the local stack, the repository settings, the app's CI                                                                                                                                                                                                                                                                                                               | 6 required checks green, 127 + 32 tests in CI                                         |
-| B     | B1 the tfvars of bootstrap, infra, platform · B2 `cost-estimate.sh` · B3 `github-setup.sh` again (variables) · B4 the caller workflow `app-backend.yml` → `ecr-push.yml`                                                                                                                                                                                                              | the workflow passes `workflow-lint`; the estimate is known                            |
-| C     | `terraform/app`: C1 the root (state key, providers, reads the platform's VPC, subnets, cluster) · C2 RDS · C3 the bucket + CloudFront + function + origin header · C4 the secrets (Secrets Manager, write-only: not in the state) · C5 the IAM roles (deploy, frontend upload, the ESO's Pod Identity) · C6 `apply-all.sh`, `teardown.sh`, `cost-estimate.sh`, the CI `validate` loop | `terraform validate` in CI; the teardown order written down                           |
-| D     | D1 the External Secrets Operator (Helm, in `terraform/app`) · D2 the `SecretStore` and the `ExternalSecret`                                                                                                                                                                                                                                                                           | rendered and validated without a cluster                                              |
-| E     | `k8s/apps/helpdesk/` with Kustomize: namespace label, ConfigMap, ServiceAccount, migration Job, Deployment (probes, requests, security context), Service, HTTPRoute (header match), PodDisruptionBudget, HPA                                                                                                                                                                          | `kubectl kustomize` + a schema check in CI (a new required check)                     |
-| F     | `deploy.yml`: F1 backend (image tag = commit SHA, migration Job, rollout, wait) · F2 frontend (build, S3 upload in the right order, invalidation) · F3 the `production` approval                                                                                                                                                                                                      | `workflow-lint` green; the steps dry-run where possible                               |
-| G     | a Grafana dashboard from the app's logs (LogQL: requests, status codes, latency, errors), as a ConfigMap                                                                                                                                                                                                                                                                              | the JSON loads in a local Grafana or is checked by its schema                         |
-| H     | live: H1 platform + app root · H2 the image push · H3 deploy · H4 the app in the browser, the admin · H5 the bypass test, the logs, the dashboard · H6 teardown · H7 the bill                                                                                                                                                                                                         | everything works from the browser; nothing left after the teardown; the cost per hour |
-| I     | the findings here, the README final, the project in the template's table                                                                                                                                                                                                                                                                                                              | merged                                                                                |
+| Phase | What                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | Done when                                                                             |
+| ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------- |
+| A     | the application, the local stack, the repository settings, the app's CI                                                                                                                                                                                                                                                                                                                                                                                                        | 6 required checks green, 127 + 32 tests in CI                                         |
+| B     | B1 the tfvars of bootstrap, infra, platform · B2 `cost-estimate.sh` · B3 `github-setup.sh` again (variables) · B4 the caller workflow `app-backend.yml` → `ecr-push.yml`                                                                                                                                                                                                                                                                                                       | the workflow passes `workflow-lint`; the estimate is known                            |
+| C     | `terraform/app`: C1 the root (state key, providers, reads the platform's VPC, subnets, cluster) · C2 RDS · C3 the bucket + CloudFront + function (C3a), the API through a VPC origin to the internal Gateway (C3b; first planned: a secret origin header) · C4 the secrets (Secrets Manager, write-only: not in the state) · C5 the IAM roles (deploy, frontend upload, the ESO's Pod Identity) · C6 `apply-all.sh`, `teardown.sh`, `cost-estimate.sh`, the CI `validate` loop | `terraform validate` in CI; the teardown order written down                           |
+| D     | D1 the External Secrets Operator (Helm, in `terraform/app`) · D2 the `SecretStore` and the `ExternalSecret`                                                                                                                                                                                                                                                                                                                                                                    | rendered and validated without a cluster                                              |
+| E     | `k8s/apps/helpdesk/` with Kustomize: namespace label, ConfigMap, ServiceAccount, migration Job, Deployment (probes, requests, security context), Service, HTTPRoute (path match; the header match was dropped in C3b), PodDisruptionBudget, HPA                                                                                                                                                                                                                                | `kubectl kustomize` + a schema check in CI (a new required check)                     |
+| F     | `deploy.yml`: F1 backend (image tag = commit SHA, migration Job, rollout, wait) · F2 frontend (build, S3 upload in the right order, invalidation) · F3 the `production` approval                                                                                                                                                                                                                                                                                               | `workflow-lint` green; the steps dry-run where possible                               |
+| G     | a Grafana dashboard from the app's logs (LogQL: requests, status codes, latency, errors), as a ConfigMap                                                                                                                                                                                                                                                                                                                                                                       | the JSON loads in a local Grafana or is checked by its schema                         |
+| H     | live: H1 platform + app root · H2 the image push · H3 deploy · H4 the app in the browser, the admin · H5 the bypass test, the logs, the dashboard · H6 teardown · H7 the bill                                                                                                                                                                                                                                                                                                  | everything works from the browser; nothing left after the teardown; the cost per hour |
+| I     | the findings here, the README final, the project in the template's table                                                                                                                                                                                                                                                                                                                                                                                                       | merged                                                                                |
 
 ## Starting point
 
@@ -69,7 +69,7 @@ and the parts never tested together until the end.
 | Observability           | on (`enable_observability = true`): the app's JSON logs in Loki and Grafana                                                                                                                                  | off: no place to look when something breaks after a deployment                                                                                                                 |
 | Database                | **Amazon RDS for PostgreSQL 18**, single-AZ `db.t4g.micro`, private subnets, the password managed by RDS in Secrets Manager                                                                                  | PostgreSQL in the cluster (StatefulSet + EBS): cheaper, but backups, upgrades and failover become our work; the app was written for RDS                                        |
 | Secrets in the cluster  | **External Secrets Operator**: Secrets Manager → a Kubernetes Secret, with a Pod Identity role that may read only this project's secrets                                                                     | Terraform writes the Kubernetes Secret: simpler, but the password would be in the Terraform state; the app reading Secrets Manager itself: a code change                       |
-| Only through CloudFront | **a secret header** that CloudFront adds and the HTTPRoute matches (Gateway API header match); without it Envoy answers 404                                                                                  | a CloudFront VPC origin with an internal NLB: stronger (nothing public), but a platform change; the CloudFront prefix list on the NLB's security group: also a platform change |
+| Only through CloudFront | **a secret header** that CloudFront adds and the HTTPRoute matches (Gateway API header match); without it Envoy answers 404. **Changed in C3b:** a VPC origin to an internal NLB (see there)                 | a CloudFront VPC origin with an internal NLB: stronger (nothing public), but a platform change; the CloudFront prefix list on the NLB's security group: also a platform change |
 | Manifests               | **Kustomize** (built into `kubectl`); CI sets the image tag with `kustomize edit set image`                                                                                                                  | a Helm chart: templates and values for one app with one environment are an extra layer with no gain                                                                            |
 | Frontend hosting        | **S3 + CloudFront** with the default `*.cloudfront.net` domain (HTTPS without an own domain): static files need no compute (no pod, no image, no scaling), and they are cached at the edge, near the visitor | an nginx container in the cluster: a pod, an image and a route for static files; an own domain: Route 53 + ACM, later if needed                                                |
 
@@ -268,6 +268,7 @@ the bucket name). They are copied from the template's tested local files; only t
 | platform  | `cluster_name`               | `"helpdesk-eks"`                                        | the infra output; `apply-all.sh` stops if the two differ                                                              |
 | platform  | `enable_observability`       | `true`                                                  | phase G builds a dashboard from the app's logs                                                                        |
 | platform  | `enable_gitops`              | `false`                                                 | this project deploys with push from GitHub Actions (Decisions); Argo CD is for the next project                       |
+| platform  | `gateway.scheme`             | `"internal"` (from C3b)                                 | the NLB gets no public address: CloudFront reaches it through a VPC origin (phase C3b)                                |
 
 - **Copied, not written from the examples:** the template's files were used in two live tests (Kubernetes version,
   chart versions, my IP, my IAM user). The examples have documentation values (`123456789012`, `203.0.113.10`).
@@ -588,3 +589,105 @@ condition {
   values   = [aws_cloudfront_distribution.frontend.arn]
 }
 ```
+
+## Phase C3b: the API through a VPC origin
+
+The second route: `/api/*` (the API, the Django admin and its static files, all under `/api/`) goes from CloudFront
+to the platform's Gateway, the rest stays on S3.
+
+### A decision changed: a VPC origin instead of the secret header
+
+The plan (Decisions, phase A) was a **public** NLB, with a secret header that CloudFront adds and the HTTPRoute
+checks. The VPC origin was rejected then as "a platform change". That was wrong: whether the Gateway's NLB is public
+is a tfvars value of the template's platform root (`gateway.scheme`), no code changes. With that, the VPC origin is
+better on every point that matters:
+
+| Question                                 | Public NLB + secret header                                                                                       | Internal NLB + VPC origin (chosen)                                         |
+| ---------------------------------------- | ---------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| Can anybody skip CloudFront?             | they reach the NLB; without the header Envoy answers 404                                                         | no: the NLB has no public address at all                                   |
+| CloudFront → NLB                         | plain HTTP over the internet: logins and tokens readable on the way (no own domain, so no certificate for HTTPS) | inside the VPC, over AWS's own network                                     |
+| A secret to keep                         | yes: in CloudFront's config, in the Terraform state, in the HTTPRoute, rotated by hand                           | none                                                                       |
+| The real client IP (README, open points) | the edge addresses are public: an extra trusted range needed                                                     | CloudFront connects from private VPC addresses, already trusted by the app |
+| The price                                | nothing extra                                                                                                    | nothing extra (VPC origins have no fee)                                    |
+| The cost in time                         | nothing                                                                                                          | creating and deleting the VPC origin takes 10-15 minutes each              |
+
+Two follow-ups, both written down for later phases:
+
+- **The local platform tfvars:** `gateway.scheme = "internal"` (B1 table below; the tfvars are not in git).
+- **The template's `smoke-test.sh`** curls the NLB from the laptop: an internal NLB cannot be reached from there.
+  Phase C6 makes that test run from a pod inside the cluster when the scheme is `internal`.
+
+### What was added
+
+| File          | What                                                                                                                  |
+| ------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `api.tf`      | the NLB looked up by the LB Controller's tags, the VPC origin, the managed `CachingDisabled` and `AllViewer` policies |
+| `frontend.tf` | the distribution: a second `origin` (the NLB through the VPC origin) and an `ordered_cache_behavior` for `/api/*`     |
+| `outputs.tf`  | only a newline at the end (left over from C3a)                                                                        |
+
+| Decision                         | Chosen                                                                | Rejected                                                                                                                                                                |
+| -------------------------------- | --------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| How Terraform finds the NLB      | `data "aws_lb"` by the LB Controller's tags (cluster, `LoadBalancer`) | the NLB's name in the tfvars: generated by the controller, changes with every new Gateway; a `kubernetes` provider read of the Service: one more provider for one value |
+| The viewer protocol for `/api/*` | `https-only`                                                          | `redirect-to-https`: a 301 for a POST makes the browser send it again as a GET, without its body                                                                        |
+| Caching the API                  | `Managed-CachingDisabled`                                             | any cache: the answers belong to one logged-in user                                                                                                                     |
+| What reaches the backend         | `Managed-AllViewer`: every header (Host too), cookie, query string    | `AllViewerExceptHostHeader`: Django would see the NLB's name as the host, ALLOWED_HOSTS and CSRF would need that name                                                   |
+
+### How it works
+
+**A request to the API:**
+
+```text
+browser ──HTTPS──► CloudFront edge ── /api/* matches the ordered behavior (checked before the default)
+                         │ no cache, the whole request passed on (Host: <id>.cloudfront.net)
+                         ▼ AWS's network
+                   VPC origin: CloudFront's network interfaces in our VPC
+                         │ HTTP :80
+                         ▼
+                   internal NLB (private subnets) ──► Envoy Gateway ──► backend pods
+```
+
+**Finding the NLB:** the LB Controller made it, so its name is not ours. Every load balancer the controller makes gets
+the same tags, so Terraform asks for the one with these:
+
+```hcl
+data "aws_lb" "gateway" {
+  tags = {
+    "elbv2.k8s.aws/cluster"    = var.cluster_name
+    "service.k8s.aws/resource" = "LoadBalancer"
+  }
+}
+```
+
+Envoy's is the only `LoadBalancer` Service of the cluster. If a second one appears, the data source stops with
+"multiple load balancers" instead of picking a random one: it fails loudly, not silently.
+
+**The VPC origin and the behavior:**
+
+```hcl
+resource "aws_cloudfront_vpc_origin" "gateway" {
+  vpc_origin_endpoint_config {
+    name                   = "${var.project_name}-gateway"
+    arn                    = data.aws_lb.gateway.arn
+    http_port              = 80
+    https_port             = 443
+    origin_protocol_policy = "http-only"
+    # ...
+  }
+}
+
+# in the distribution:
+ordered_cache_behavior {
+  path_pattern             = "/api/*"
+  target_origin_id         = "gateway-nlb"
+  viewer_protocol_policy   = "https-only"
+  cache_policy_id          = data.aws_cloudfront_cache_policy.caching_disabled.id
+  origin_request_policy_id = data.aws_cloudfront_origin_request_policy.all_viewer.id
+  # ...
+}
+```
+
+**For phase E (the manifests):** `DJANGO_ALLOWED_HOSTS` and `DJANGO_CSRF_TRUSTED_ORIGINS` get the CloudFront
+domain (the `frontend_url` output); the HTTPRoute matches the path `/api` only, no header.
+
+**To check in phase H:** the NLB's security group (made by the LB Controller) lets in the VPC's addresses, where the
+VPC origin's network interfaces are; and a request to the NLB from outside the VPC gets no answer at all.

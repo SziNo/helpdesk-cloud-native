@@ -106,7 +106,7 @@ data "aws_cloudfront_response_headers_policy" "security_headers" {
 resource "aws_cloudfront_distribution" "frontend" {
   enabled = true
   # The name shown in the console's list of distributions.
-  comment = "${var.project_name}: frontend (S3)"
+  comment = "${var.project_name}: frontend (S3) and API (Gateway)"
   # What https://<id>.cloudfront.net/ (no path) returns.
   default_root_object = "index.html"
   # Edge locations in Europe and North America only: the cheapest price class.
@@ -123,6 +123,18 @@ resource "aws_cloudfront_distribution" "frontend" {
     domain_name = aws_s3_bucket.frontend.bucket_regional_domain_name
     # Sign every request to the bucket (the OAC above): this is what the bucket policy lets in.
     origin_access_control_id = aws_cloudfront_origin_access_control.frontend.id
+  }
+
+  # The second origin: the platform's Gateway through the VPC origin (api.tf).
+  origin {
+    # Our own label: the /api/* behavior below refers to the origin by it.
+    origin_id = "gateway-nlb"
+    # The NLB's DNS name. It is private, but CloudFront resolves it inside the VPC.
+    domain_name = data.aws_lb.gateway.dns_name
+
+    vpc_origin_config {
+      vpc_origin_id = aws_cloudfront_vpc_origin.gateway.id
+    }
   }
 
   # ---------- What to do with a request: a "behavior" (this one: every path; C3b adds /api/*) ----------
@@ -147,6 +159,26 @@ resource "aws_cloudfront_distribution" "frontend" {
       event_type   = "viewer-request"
       function_arn = aws_cloudfront_function.spa_routing.arn
     }
+  }
+
+  # ---------- /api/*: to the backend (Django: the API, the admin, the admin's static files) ----------
+  # An ordered behavior is checked before the default one: /api/* goes here, everything else to S3.
+  ordered_cache_behavior {
+    path_pattern     = "/api/*"
+    target_origin_id = "gateway-nlb"
+    # https-only, not redirect-to-https: a 301 for a POST would make the browser send it again as a GET.
+    viewer_protocol_policy = "https-only"
+    # Every method: the API writes (POST, PATCH, DELETE). Only GET and HEAD could be cached at all.
+    allowed_methods = ["GET", "HEAD", "OPTIONS", "PUT", "POST", "PATCH", "DELETE"]
+    cached_methods  = ["GET", "HEAD"]
+    compress        = true
+
+    # Nothing cached: the answers belong to the logged-in user (api.tf).
+    cache_policy_id = data.aws_cloudfront_cache_policy.caching_disabled.id
+    # The whole request passed on: Host, Authorization, cookies, query strings (api.tf).
+    origin_request_policy_id = data.aws_cloudfront_origin_request_policy.all_viewer.id
+    # The same security headers as the frontend's answers.
+    response_headers_policy_id = data.aws_cloudfront_response_headers_policy.security_headers.id
   }
 
   # A required block: no country is blocked.
