@@ -1,0 +1,18 @@
+terraform {
+  required_version = "~> 1.16"
+
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 6.0" # the same major version as the other roots
+    }
+  }
+
+  # Partial configuration, like infra and platform: the bucket comes from backend.hcl.
+  # The same bucket, its own key: the app's state is a separate file, destroyed and rebuilt on its own.
+  backend "s3" {
+    key          = "app/terraform.tfstate"
+    use_lockfile = true # a lock file next to the state in S3: two applies cannot run at the same time
+    encrypt      = true
+  }
+}
