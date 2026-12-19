@@ -6,10 +6,17 @@ terraform {
       source  = "hashicorp/aws"
       version = "~> 6.0" # the same major version as the other roots
     }
-
     random = {
       source  = "hashicorp/random"
       version = "~> 3.7" # 3.7+: ephemeral random_password, never written to the state (secrets.tf)
+    }
+    kubernetes = {
+      source  = "hashicorp/kubernetes"
+      version = "~> 3.0" # the same major version as terraform/platform: the namespace, RBAC, ConfigMap (cluster.tf)
+    }
+    helm = {
+      source  = "hashicorp/helm"
+      version = "~> 3.0" # the same major version as terraform/platform: External Secrets (phase D2)
     }
   }
 
