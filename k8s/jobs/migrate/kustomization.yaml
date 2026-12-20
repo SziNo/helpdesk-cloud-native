@@ -18,5 +18,8 @@ labels:
       app.kubernetes.io/component: migration
     includeSelectors: false
 
+# Everything the Job needs that Terraform does not make: its ServiceAccount (phase H). The Secrets and the ConfigMap
+# it reads come from Terraform (D1, D2), so they exist before any deploy.
 resources:
+  - serviceaccount.yaml
   - job.yaml
