@@ -3924,7 +3924,7 @@ User.objects.create_superuser(email=email, name=..., password=...)
 ```
 
 **Checked before the commit:** `ruff check` and `ruff format --check` on the command and the tests; `kubeconform
--strict` on the Job. The tests run in CI (`app-backend`, against PostgreSQL).
+-strict` on the Job. The tests: locally against a throw-away PostgreSQL (the `docker run ... -p 5433:5432` + `TEST_DATABASE_URL` of `apps/backend/README.md`, "Tests"): 5 passed; in CI (`app-backend`) with the other 127.
 
 ### The code, with its comments
 
