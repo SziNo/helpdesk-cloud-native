@@ -1,8 +1,8 @@
 # Project notes: helpdesk-cloud-native
 
 Every step of THIS project from the first preparation on, with its decisions and their alternatives, in the order it
-happened: what was done, why, what came out. The platform's decisions are in [notes.md](notes.md) (from the
-template); this file has only what the project adds. The check questions of every step, with their answers:
+happened: what was done, why, what came out. The platform's decisions are in the template's [notes.md](https://github.com/SziNo/eks-platform-template/blob/main/docs/notes.md)
+(not copied here); this file has only what the project adds. The check questions of every step, with their answers:
 [project-questions.md](project-questions.md). Every phase ends with **"The code, with its comments"**: the files it added, whole, with
 the comment on every line, so the reasons and the code can be read in one place.
 
@@ -44,7 +44,7 @@ and the parts never tested together until the end.
 | B     | B1 the tfvars of bootstrap, infra, platform · B2 `cost-estimate.sh` · B3 `github-setup.sh` again (variables) · B4 the caller workflow `app-backend.yml` → `ecr-push.yml`                                                                                                                                                                                                                                                                                                                                                                                                                | the workflow passes `workflow-lint`; the estimate is known                            |
 | C     | `terraform/app`: C1 the root (state key, providers, reads the platform's VPC, subnets, cluster) · C2 RDS · C3 the bucket + CloudFront + function (C3a), the API through a VPC origin to the internal Gateway (C3b; first planned: a secret origin header) · C4 the secrets (Secrets Manager, write-only: not in the state) · C5 the IAM roles: C5a the frontend upload and the ESO's Pod Identity, C5b the backend deploy through CodeBuild in the VPC · C6 `apply-all.sh`, `teardown.sh`, `smoke-test.sh` (`cost-estimate.sh` and the CI `validate` loop came earlier, with C2 and C1) | `terraform validate` in CI; the teardown order written down                           |
 | D     | D1 the External Secrets Operator (Helm, in `terraform/app`) · D2 the `SecretStore` and the `ExternalSecret`                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | rendered and validated without a cluster                                              |
-| E     | `k8s/apps/helpdesk/` with Kustomize: namespace label, ConfigMap, ServiceAccount, migration Job, Deployment (probes, requests, security context), Service, HTTPRoute (path match; the header match was dropped in C3b), PodDisruptionBudget, HPA                                                                                                                                                                                                                                                                                                                                         | `kubectl kustomize` + a schema check in CI (a new required check)                     |
+| E     | `k8s/apps/helpdesk/` with Kustomize: namespace label, ConfigMap, ServiceAccount, migration Job, Deployment (probes, requests, security context), Service, HTTPRoute (path match; the header match was dropped in C3b), PodDisruptionBudget (the HPA of the plan was not built: a fixed two pods, phase H)                                                                                                                                                                                                                                                                               | `kubectl kustomize` + a schema check in CI (a new required check)                     |
 | F     | `deploy.yml`: F1 backend (image tag = commit SHA, migration Job, rollout, wait) · F2 frontend (build, S3 upload in the right order, invalidation) · F3 the `production` approval                                                                                                                                                                                                                                                                                                                                                                                                        | `workflow-lint` green; the steps dry-run where possible                               |
 | G     | a Grafana dashboard from the app's logs (LogQL: requests, status codes, latency, errors), as a ConfigMap                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | the JSON loads in a local Grafana or is checked by its schema                         |
 | H     | live: H1 platform + app root · H2 the image push · H3 deploy · H4 the app in the browser, the admin · H5 the bypass test, the logs, the dashboard · H6 teardown · H7 the bill                                                                                                                                                                                                                                                                                                                                                                                                           | everything works from the browser; nothing left after the teardown; the cost per hour |
@@ -481,7 +481,8 @@ updates:
 ## A guide before phase B: Helm, Kustomize and Terraform
 
 Before the platform is set up for this project (phase B), a new guide went into the template and this repository:
-[`docs/guides/infrastructure/12-helm-kustomize-terraform.md`](guides/infrastructure/12-helm-kustomize-terraform.md).
+[`docs/guides/infrastructure/12-helm-kustomize-terraform.md`](https://github.com/SziNo/eks-platform-template/blob/main/docs/guides/infrastructure/12-helm-kustomize-terraform.md)
+(in the template; this repository carried a copy until phase H).
 
 - **Why now:** phase B installs the platform with Terraform, which installs about ten Helm charts; phase E writes the
   app's manifests with Kustomize. The guide says what each tool is and where each belongs, before both are used.
@@ -536,8 +537,10 @@ the bucket name). They are copied from the template's tested local files; only t
 
 - **Copied, not written from the examples:** the template's files were used in two live tests (Kubernetes version,
   chart versions, my IP, my IAM user). The examples have documentation values (`123456789012`, `203.0.113.10`).
-- **The GitHub OIDC provider:** only one per AWS account. The template's environment is torn down, so this project
-  creates it (`create_github_oidc_provider = true`). If the template ever runs at the same time, one of them sets `false`.
+- **The GitHub OIDC provider:** only one per AWS account. The plan was `create_github_oidc_provider = true`, since
+  the template's environment was torn down. **Corrected in phase H:** the provider was still in the account (the
+  template's teardown leaves it; an IAM OIDC provider costs nothing), so the tfvars have `false`. Always check first:
+  `aws iam list-open-id-connect-providers` (the README's step 3 says the same).
 - **The OIDC subject** comes from GitHub, not from memory:
   `gh api repos/SziNo/helpdesk-cloud-native --jq '"repo:\(.owner.login)@\(.owner.id)/\(.name)@\(.id)"'`.
   `apply-all.sh` compares it with GitHub again before it builds anything.
@@ -2529,7 +2532,7 @@ kubectl -n "$NS" run "probe-$RANDOM" --image="$IMAGE_TOOLS" --restart=Never --rm
 **Checked before the commit:** `bash -n` and `shellcheck -x` on all four files: clean. The tfvars checks were tried on
 scratch copies of the tfvars. The scripts' real test is the live phase (H).
 
-**The template's guides** (`docs/guides/scripts/`) describe the template's version of these scripts, without the app
+**The template's guides** ([`docs/guides/scripts/`](https://github.com/SziNo/eks-platform-template/blob/main/docs/guides/scripts/01-bash-and-common.md), in the template) describe the template's version of these scripts, without the app
 root. They stay as they are: this section is the reference for what this project changed.
 
 ### The code, with its comments: the whole diff
@@ -5189,3 +5192,121 @@ different nodes first, and the PDB second.
   token, a ticket created, the list shows only the user's own); the NLB unreachable from outside; the deploy's group
   may create Deployments but not read Secrets.
 - **The README's times** were too high: `apply-all.sh` ran in about 36 minutes (infra ~16, app ~14), not 60-70.
+
+### Step 8: the teardown, and checking that nothing is left
+
+**The teardown ran in 20 min 31 s**, the app root included (the README said 45-55): the app root 39 resources (the
+CloudFront VPC origin alone about 10 minutes), then the platform, the infra 46, the state bucket 6.
+
+**The VPC origin while it is deleted:** its status is `Deploying` (the change spreading to CloudFront's edge
+locations), not `Deleting`. It looked stuck at 6 minutes; it was not.
+
+**Two warnings at the end, both false:**
+
+1. `WARNING: CloudFront distributions still there: None`. The AWS CLI prints `None` as text when a query finds
+   nothing (`DistributionList.Items` is absent when there are no distributions at all), and the report took the word
+   for a result. Fixed in `teardown.sh` (below).
+2. `the tagging API still lists 38 resource(s)`: instances, volumes, ENIs, the NAT gateway. The tagging API forgets
+   deleted resources only after a while; the script says so itself. Not taken on trust: every service was asked
+   directly, and every answer was empty (no instance, volume, ENI, NAT, Elastic IP, load balancer, RDS instance or
+   snapshot, CloudFront distribution, VPC origin or secret). The README's step 8 has the commands now.
+
+**The cost guardian** confirmed it: `clusters: 0, billed_resources: 0, nothing to report`. Its weekly AI summary ran
+too (5 services summarized by Claude Haiku 4.5 through Bedrock's `eu.` inference profile): the template's open item
+"the Bedrock summary" works now. Then the guardian was destroyed as well (19 resources): **on a learning account
+nothing stays behind**, not even the guardian. The README's step 9 says so now: on before step 5, off after step 8.
+
+### Fix 3: four small script fixes
+
+| Script                     | What was wrong                                                                                                       | The fix                                                                             |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| `scripts/lib/common.sh`    | `source scripts/lib/common.sh` in a terminal turned strict mode on in that shell; the next failing command closed it | it refuses an interactive shell (`$-` has `i`) with a message and the subshell form |
+| `scripts/teardown.sh`      | `None` (the CLI's text for "nothing found") reported as a leftover                                                   | `None` counts as empty; the times in the header and step 1b are the measured ones   |
+| `scripts/cost-estimate.sh` | 2 public IPv4 counted for the Gateway's NLB, but an internal NLB has none (0.010 USD/h too much)                     | reads `gateway.scheme` from the platform's tfvars, like `apply-all.sh`              |
+| `scripts/apply-all.sh`     | the summary said "empty until the first deploy, phase F": a reader does not know the phases                          | "empty until the first deploy: gh workflow run deploy.yml, README step 6"           |
+
+**Why `common.sh` refuses, and not only a warning in the README:** a rule in a document is read once and forgotten;
+a check in the file stops the mistake every time. `return 1`, not `exit 1`: `exit` in a sourced file would close the
+very terminal the check protects. In a script `$-` has no `i`, so the scripts are not affected.
+
+**Checked:** `bash -n` and `shellcheck -x` on the four files: clean. The guard in an interactive `bash -i`: the
+message, return code 1, the shell stays. The estimate with both schemes: `Gateway: NLB + 3 public IPv4` (0.040) for
+`internet-facing`, `Gateway: internal NLB (no public IPv4)` (0.025) for `internal`.
+
+#### The code, with its comments
+
+`scripts/lib/common.sh` (the new lines, before the strict mode)
+
+```bash
+# Scripts only, never your terminal: sourced there, strict mode would stay on in the shell, and the first failing
+# command would close the whole terminal (it happened in the helpdesk's live test). For one helper by hand, use a
+# subshell: bash -c 'source scripts/lib/common.sh && gateway_scheme public'
+if [[ $- == *i* ]]; then
+  printf 'scripts/lib/common.sh is for scripts, not an interactive shell. Use a subshell, e.g.\n' >&2
+  printf "  bash -c 'source scripts/lib/common.sh && gateway_scheme public'\n" >&2
+  return 1
+fi
+```
+
+`scripts/teardown.sh` (the report function)
+
+```bash
+report() { # report <what> <ids>
+  # Empty, or "None": the AWS CLI's text output for a query that found nothing (a list that is absent, e.g. no
+  # CloudFront distributions at all). Both mean "nothing left" (the live test warned about "None").
+  if [ -z "$2" ] || [ "$2" = "None" ]; then return 0; fi
+  warn "$1 still there: $2"
+  leftovers=1
+}
+```
+
+`scripts/cost-estimate.sh` (the changed lines)
+
+```bash
+# gateway.scheme: an internal NLB gets no public IPv4 (the same check as apply-all.sh's)
+gateway_internal=false
+grep -Eq '^[[:space:]]*scheme[[:space:]]*=[[:space:]]*"internal"' "$PLATFORM_VARS" && gateway_internal=true
+...
+  if (internal == "true") line("Gateway: internal NLB (no public IPv4)", nlb)
+  else line(sprintf("Gateway: NLB + %d public IPv4 (one per zone)", zones), nlb + zones * ip)
+```
+
+### The platform's learning material: only in the template
+
+Until phase H this repository carried a copy of the template's `docs/` (the learning path, 22 guides, `notes.md`,
+`eks-jogosultsagok.md`). It went away in the last pull request of the phase:
+
+- **Why:** the project does not need it, and the platform's material will keep changing (new guides, rewrites). Two
+  copies would need two updates, and one of them would fall behind.
+- **Checked first:** `diff -rq` between the two `docs/` folders, after `git pull` in the template: every copied file
+  byte for byte the same. Nothing of mine was lost.
+- **What stays:** `project-notes.md`, `project-questions.md`, `app-history.md`, and `docs/README.md`, rewritten as
+  an index of these three with links to the template's material on GitHub. The seven links that pointed into the
+  copies (the README, these notes, the questions) point to the template now.
+- **"md 9.3" in the code's comments** (from the template, unchanged) refer to `eks-jogosultsagok.md`'s chapters:
+  `docs/README.md` says where to find them.
+
+### Noticed, not changed (possible improvements)
+
+- **The migration Job's lines have level `unk` in Grafana:** `manage.py` prints plain text, not JSON, so Loki finds
+  no level. Cosmetic: the lines are readable, the panel shows them.
+- **The admin's static files reach the backend every time:** `/api/*` is not cached by CloudFront (`CachingDisabled`,
+  the API's answers are per user), and `/api/static/*` falls under it. A separate cache behavior for `/api/static/*`
+  could cache them for a year: Django's file names have a hash in them, so a new version gets a new name. Only the
+  admin uses them; not worth a change now.
+- **No HPA:** the plan of phase E had one; the backend runs a fixed two pods. The next project builds one, with a load
+  test (the HPA adds pods, Karpenter adds a node).
+- **The real client IP** arrives in the request log (`ip`): CloudFront and Envoy pass `X-Forwarded-For` correctly,
+  and the backend trusts only the private ranges.
+
+### Phase H in numbers
+
+| What                                                                            | Result                                                                         |
+| ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| `apply-all.sh`, all five roots                                                  | ~36 minutes (infra ~16, app ~14: the VPC origin 10)                            |
+| deploy (push → image → approval → CodeBuild → frontend)                         | 1 min 36 s - 1 min 56 s after the approval                                     |
+| smoke test                                                                      | 10 of 10                                                                       |
+| README step 7 (browser, API, admin, closed NLB, the deploy's rights, dashboard) | everything as written                                                          |
+| problems found                                                                  | 2 (the migration Job's ServiceAccount, both pods on one spot node), fixed live |
+| `teardown.sh`                                                                   | 20 min 31 s; afterwards every service empty                                    |
+| small fixes after the run                                                       | 4 scripts, the README's times, costs and teardown checks                       |

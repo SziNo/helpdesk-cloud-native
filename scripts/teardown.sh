@@ -22,8 +22,8 @@
 #      (infra, platform, and app if it has one)
 #  10. report: what still costs money (instances, volumes, NAT gateways, Elastic IPs, load balancers)
 #
-# ONE confirmation at the start (type the project name), then it runs on its own (~20-25 minutes; with the
-# app root ~45-55: CloudFront with a VPC origin and RDS are slow to delete).
+# ONE confirmation at the start (type the project name), then it runs on its own (~20-25 minutes, the app root
+# included: 21 in the helpdesk's live test, of which the CloudFront VPC origin alone ~10).
 # Safe to run again after a failure: every step skips what is already gone.
 #
 # Usage:  ./scripts/teardown.sh
@@ -102,7 +102,7 @@ fi
 if [ "$app_has_state" = true ]; then
   [ "$cluster_exists" = true ] \
     || fail "terraform/app still has resources, but the cluster is gone: its data sources cannot plan a destroy. Notes: phase C6, \"When the app root cannot be destroyed\""
-  log "1b. terraform destroy: app (RDS, CloudFront and its VPC origin, secrets, roles: ~20-30 minutes)"
+  log "1b. terraform destroy: app (RDS, CloudFront and its VPC origin, secrets, roles: ~10-15 minutes)"
   tf app destroy -input=false -auto-approve
 else
   log "1b. app: no state (or no app root), skipped"
@@ -278,7 +278,9 @@ info "Before a local plan: terraform init -reconfigure (in terraform/infra or te
 log "10. What still costs money in $region"
 leftovers=0
 report() { # report <what> <ids>
-  [ -z "$2" ] && return 0
+  # Empty, or "None": the AWS CLI's text output for a query that found nothing (a list that is absent, e.g. no
+  # CloudFront distributions at all). Both mean "nothing left" (the live test warned about "None").
+  if [ -z "$2" ] || [ "$2" = "None" ]; then return 0; fi
   warn "$1 still there: $2"
   leftovers=1
 }
