@@ -881,3 +881,33 @@ configmaps); the Role in the cluster has `[""]`
 (`kubectl -n helpdesk get role deployer -o jsonpath='{.rules[1].apiGroups}'`).
 
 </details>
+
+**20.5** Both backend pods had a PodDisruptionBudget (`minAvailable: 1`), yet a spot interruption left no pod for a
+few seconds. How?
+
+<details><summary>Answer</summary>
+
+Both pods were on the interrupted node. The PDB let Karpenter evict one; the other had to wait for the replacement to
+be ready. A spot interruption gives only 2 minutes, then the node goes, and a forced termination does not wait for
+the PDB. The fix: a spread by `kubernetes.io/hostname` with `DoNotSchedule`, so one node never holds both pods.
+
+</details>
+
+**20.6** Why a topology spread and not pod anti-affinity for "never two pods on one node"?
+
+<details><summary>Answer</summary>
+
+For two pods both work. Required anti-affinity allows at most one pod per node, so a third replica on two nodes could
+never schedule. A spread with `maxSkew: 1` only keeps the counts even (2 and 1 is fine), so it still works when the
+Deployment grows.
+
+</details>
+
+**20.7** What does `matchLabelKeys: [pod-template-hash]` change during a rollout?
+
+<details><summary>Answer</summary>
+
+The spread counts only the pods of the same version (the same ReplicaSet). Without it, the old pods being replaced
+are counted too, and with `DoNotSchedule` they could block the new pod's placement until they are gone.
+
+</details>

@@ -189,8 +189,8 @@ npm run dev
 
 On AWS no `.env` is used: the settings come from Terraform (a ConfigMap) and the secrets from Secrets Manager.
 
-**Cost** while it runs (eu-west-1, `./scripts/cost-estimate.sh --app-nodes 1` prints it line by line from your tfvars):
-**~0.38 USD/hour**, ~9 USD for a day forgotten. Always finish with step 8.
+**Cost** while it runs (eu-west-1, `./scripts/cost-estimate.sh --app-nodes 2` prints it line by line from your tfvars):
+**~0.42 USD/hour**, ~10 USD for a day forgotten (two spot apps nodes: the backend's two pods never share one). Always finish with step 8.
 
 ### 1. Log in
 
@@ -251,18 +251,18 @@ Protections, the ruleset with the **seven** required checks, the `production` en
 ### 5. Build the environment
 
 ```bash
-./scripts/cost-estimate.sh --app-nodes 1   # ~0.38 USD/h
-./scripts/apply-all.sh                     # ~60-70 minutes; read every plan, Enter alone means NO
+./scripts/cost-estimate.sh --app-nodes 2   # two apps nodes: the backend pods never share one (phase H)
+./scripts/apply-all.sh                     # ~40 minutes (36 in the live test); read every plan, Enter alone means NO
 ```
 
-| Phase     | What                                                                                                                                                       | Time       |
-| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- |
-| checks    | tools, the four tfvars against each other, your IP, the Gateway internal, the cost                                                                         | seconds    |
-| bootstrap | the state bucket                                                                                                                                           | ~1 min     |
-| infra     | VPC, EKS, the system nodes, ECR, the CI roles; `y` connects GitHub Actions                                                                                 | ~20 min    |
-| platform  | LB controller, Karpenter, the internal Gateway, observability                                                                                              | ~8-10 min  |
-| app       | RDS, S3 + CloudFront + its VPC origin, secrets, roles, the deploy build, External Secrets, the namespace, the dashboard; `y` connects the deploy to GitHub | ~20-30 min |
-| summary   | nodes, pods, the app's address, the command for the admin password                                                                                         |            |
+| Phase     | What                                                                                                                                                       | Time      |
+| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- |
+| checks    | tools, the four tfvars against each other, your IP, the Gateway internal, the cost                                                                         | seconds   |
+| bootstrap | the state bucket                                                                                                                                           | ~1 min    |
+| infra     | VPC, EKS, the system nodes, ECR, the CI roles; `y` connects GitHub Actions                                                                                 | ~16 min   |
+| platform  | LB controller, Karpenter, the internal Gateway, observability                                                                                              | ~8-10 min |
+| app       | RDS, S3 + CloudFront + its VPC origin, secrets, roles, the deploy build, External Secrets, the namespace, the dashboard; `y` connects the deploy to GitHub | ~14 min   |
+| summary   | nodes, pods, the app's address, the command for the admin password                                                                                         |           |
 
 ### 6. The first deploy
 
@@ -276,8 +276,9 @@ gh api -X POST "repos/<you>/helpdesk-cloud-native/actions/runs/$run_id/pending_d
 gh run watch "$run_id"                     # the image, the CodeBuild log, the frontend upload
 ```
 
-(Approving in the browser works too: the run's page → Review deployments.) From now on every merge that changes
-`apps/` or `k8s/` deploys the same way.
+(Approving in the browser works too: the run's page → Review deployments; GitHub also e-mails the required reviewer
+a link to it.) From now on every merge that changes `apps/` or `k8s/` deploys the same way: it starts by itself, so
+do not start a second run by hand after such a merge.
 
 ### 7. Check that it works
 

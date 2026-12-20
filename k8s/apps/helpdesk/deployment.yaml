@@ -29,15 +29,32 @@ spec:
       # The Karpenter nodes: the two system nodes are full (the platform's rule, live test 2).
       nodeSelector:
         node-role: apps
-      # Spread the two pods over the zones when possible (a zone failure keeps one), but still schedule them if
-      # only one zone has room.
       topologySpreadConstraints:
+        # Never two pods on the same node (phase H): a spot interruption takes one node, so at most one pod. If the
+        # apps nodes have no room for the second pod, Karpenter starts a new node rather than stacking them.
+        # Both pods on one node lost the backend for a few seconds in the live test: Karpenter evicted the first pod
+        # by the PDB, but the 2-minute spot warning ran out before the new pod was ready, and the second one was
+        # terminated by force (a forced termination does not wait for the PDB).
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: backend
+          # Count only the pods of the same version: during a rollout the new pods spread among themselves, the
+          # old ones being replaced do not block them (the Kubernetes docs' advice for Deployments).
+          matchLabelKeys:
+            - pod-template-hash
+        # Spread over the zones when possible (a zone failure keeps one), but still schedule if only one zone has
+        # room: a preference, not a rule.
         - maxSkew: 1
           topologyKey: topology.kubernetes.io/zone
           whenUnsatisfiable: ScheduleAnyway
           labelSelector:
             matchLabels:
               app.kubernetes.io/name: backend
+          matchLabelKeys:
+            - pod-template-hash
       # gunicorn's graceful_timeout is 20 s (gunicorn.conf.py): it must finish before the SIGKILL at 30 s.
       terminationGracePeriodSeconds: 30
       securityContext:
