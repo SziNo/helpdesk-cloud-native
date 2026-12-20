@@ -29,6 +29,7 @@ The platform's questions (the cluster, Karpenter, the Gateway, Argo CD...) are i
 17. [Phase E3: a CI check for the manifests](#17-phase-e3-a-ci-check-for-the-manifests)
 18. [Phase F: the deployment](#18-phase-f-the-deployment)
 19. [Phase G: the Grafana dashboard](#19-phase-g-the-grafana-dashboard)
+20. [Phase H: the live test](#20-phase-h-the-live-test)
 
 ---
 
@@ -833,5 +834,50 @@ off, everything in it comes from code.
 
 No: the request log line is written after the answer, so a request that was never answered has no line at all. Only
 Envoy's own metrics (or its access log) would show it: the limit of log-based numbers.
+
+</details>
+
+## 20. Phase H: the live test
+
+Notes: "Phase H: the live test"
+
+**20.1** The first deploy stopped: the migration Job was `Failed` with `0/1` and no pod at all. Where do you look
+for the reason, and what was it?
+
+<details><summary>Answer</summary>
+
+In the Job's **events** (`kubectl describe job migrate`, or `kubectl get events`): without a pod there are no logs.
+The events said `serviceaccount "backend" not found`: the Job used the backend's ServiceAccount, which the deploy
+applies only after the migration. The fix: the Job has its own ServiceAccount (`migrate`) in its own folder, applied
+together with it.
+
+</details>
+
+**20.2** Why did this error not show up in any test before the live test?
+
+<details><summary>Answer</summary>
+
+It happens only into an **empty** namespace. On a cluster where the app had been deployed once, the backend's
+ServiceAccount already exists, and the wrong order stays hidden. A deploy must work from nothing: every object a step
+uses must be made by that step or an earlier one.
+
+</details>
+
+**20.3** The SecretStore shows `CAPABILITIES ReadWrite`. Can External Secrets write into Secrets Manager?
+
+<details><summary>Answer</summary>
+
+No. The column is what the AWS provider can do in general (read, and write back with a PushSecret). What it may do
+here is decided by the IAM policy of its Pod Identity role, which allows only reading the app's two secrets.
+
+</details>
+
+**20.4** The plan showed `api_groups = [null]` in the deploy's Role, where the code has `[""]`. A bug?
+
+<details><summary>Answer</summary>
+
+No, only how the Kubernetes provider displays the empty string. `""` is the core API group (pods, services,
+configmaps); the Role in the cluster has `[""]`
+(`kubectl -n helpdesk get role deployer -o jsonpath='{.rules[1].apiGroups}'`).
 
 </details>

@@ -4979,3 +4979,116 @@ says so at its top.
 
 **What is not repeated from the template:** the long explanations of the AWS account, quotas, SSO and the cost
 guardian's options: the section links to the template's README for those.
+
+## Phase H: the live test
+
+The whole project on AWS for the first time, step by step along the README's "Run it on AWS". Every failure gets a
+fix in its own small pull request, with the README corrected where a step was wrong. What went well is recorded too:
+it is the proof that the design holds.
+
+### What worked the first time
+
+- **bootstrap, infra, platform:** applied without an error (infra 46 resources in about 16 minutes).
+- **The Gateway is internal**, as planned in C3b. Checked from the cluster, not from the NLB's name: the name of an
+  internal NLB does **not** start with `internal-` here (`k8s-envoygat-...elb.eu-west-1.amazonaws.com`), which proves
+  C6's choice to read the scheme from the Service's annotation.
+
+  ```bash
+  kubectl -n envoy-gateway-system get svc -l gateway.envoyproxy.io/owning-gateway-name=public \
+    -o jsonpath='{.items[0].metadata.annotations.service\.beta\.kubernetes\.io/aws-load-balancer-scheme}'; echo
+  # internal
+  ```
+
+  Run it **after** the platform apply: while the apply is still installing Envoy Gateway, the Service does not exist
+  yet and the command prints `array index out of bounds` (an empty list, not a wrong label).
+
+- **The app root:** 39 resources, no error. `data "aws_lb"` found exactly one NLB by its tags (zero or two would
+  have stopped the plan). The slow parts: the CloudFront **VPC origin 10 min 19 s**, the RDS instance 8 min, the
+  distribution 3 min, so about 14 minutes in all; the long run of `Still creating...` lines is normal.
+- **The Role's core API group:** the plan shows `api_groups = [null]` where the code has `[""]` (the core group:
+  pods, services, configmaps). Only the provider's display: the Role in the cluster has `[""]`.
+
+  ```bash
+  kubectl -n helpdesk get role deployer -o jsonpath='{.rules[1].apiGroups}'; echo
+  # [""]
+  ```
+
+- **External Secrets:** the SecretStore `Valid`, both ExternalSecrets `SecretSynced` within a minute. The store's
+  `CAPABILITIES ReadWrite` column is what the AWS provider **can** do (read, and write back with a PushSecret); what
+  it **may** do is the IAM policy's choice, and that allows only reading.
+
+### Fix 1: the migration Job's ServiceAccount (the first deploy into an empty namespace)
+
+**What happened:** the first deploy stopped in CodeBuild, after 5 minutes of waiting, with
+`The migration did not complete (failed)`. The Job had not started a single pod. Its events said why:
+
+```text
+Warning  FailedCreate      job-controller  Error creating: pods "migrate-" is forbidden: error looking up service
+                                           account helpdesk/backend: serviceaccount "backend" not found
+Warning  DeadlineExceeded  job-controller  Job was active longer than specified deadline
+```
+
+**Why:** the Job used the backend's ServiceAccount, `backend`. That ServiceAccount is in `k8s/apps/helpdesk`, which
+the deploy applies **after** the migration (phase F: the Job must finish before the new pods start). On every later
+deploy it would already exist, so a test against a cluster where the app had run once would never show this; only a
+deploy into an **empty** namespace does. Without a pod there were no logs either: the build's
+`kubectl logs job/migrate` waited for a pod and printed `timed out waiting for the condition`.
+
+**How to find such an error:** a Job without pods tells the reason only in its events:
+
+```bash
+kubectl -n helpdesk describe job migrate | tail -20      # the Events at the end
+kubectl -n helpdesk get events --sort-by=.lastTimestamp | tail -20
+```
+
+**The fix:** the Job gets its **own** ServiceAccount, `migrate`, in its own folder. `kubectl apply -k
+k8s/jobs/migrate` now creates the ServiceAccount and the Job together, so the order of the folders no longer matters.
+
+| Option                                                            | Chosen? | Why                                                                                                                                        |
+| ----------------------------------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| **the Job's own ServiceAccount in `k8s/jobs/migrate`**            | **yes** | the folder holds everything the Job needs: no hidden order between the folders; one identity per workload (least privilege, clear audit)   |
+| apply the backend's ServiceAccount first, in the buildspec        | no      | a hidden rule in a script ("this one file first"), easy to break by the next change; the Job and the server would still share one identity |
+| the ServiceAccount in Terraform, next to the namespace            | no      | it belongs to the app's manifests; Terraform would own an object the deploy uses, and the split of phase E (who makes what) would blur     |
+| `serviceAccountName` left out (the namespace's `default` account) | no      | it works, but `default` is shared by everything that names nothing; the restricted, token-less identity would depend on nobody touching it |
+
+**What else this needs:** nothing. The deploy's Role (D1) may already create ServiceAccounts; the new one has the
+labels of the folder (`part-of: helpdesk`, `component: migration`), so the app's `--prune` leaves it alone, like the
+Job. The old `backend` ServiceAccount stays the server's.
+
+**The lesson:** a deploy must work into an **empty** namespace, not only into one where it ran before. Every
+object a step uses must be made by that step or an earlier one; a test on a used cluster hides a wrong order.
+
+#### The code, with its comments
+
+`k8s/jobs/migrate/serviceaccount.yaml` (new)
+
+```yaml
+# The migration Job's own identity in the cluster. In this folder, so it is applied together with the Job, BEFORE
+# the app (k8s/apps/helpdesk): the first deploy into an empty namespace failed when the Job used the backend's
+# ServiceAccount, which did not exist yet (phase H). Like the backend's: no Kubernetes API access, no AWS role, no
+# token mounted.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: migrate
+automountServiceAccountToken: false
+```
+
+`k8s/jobs/migrate/job.yaml` (the changed lines)
+
+```yaml
+      # Its own identity (serviceaccount.yaml, this folder): not the backend's, which the app applies only AFTER
+      # this Job, so on the first deploy it did not exist yet (phase H).
+      serviceAccountName: migrate
+      automountServiceAccountToken: false
+```
+
+`k8s/jobs/migrate/kustomization.yaml` (the changed lines)
+
+```yaml
+# Everything the Job needs that Terraform does not make: its ServiceAccount (phase H). The Secrets and the ConfigMap
+# it reads come from Terraform (D1, D2), so they exist before any deploy.
+resources:
+  - serviceaccount.yaml
+  - job.yaml
+```

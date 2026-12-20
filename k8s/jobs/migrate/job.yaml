@@ -17,7 +17,9 @@ spec:
     spec:
       # A failed pod stays (for its logs), the Job makes a new one: never restart inside the same pod.
       restartPolicy: Never
-      serviceAccountName: backend # the backend's identity (k8s/apps/helpdesk): no API token either
+      # Its own identity (serviceaccount.yaml, this folder): not the backend's, which the app applies only AFTER
+      # this Job, so on the first deploy it did not exist yet (phase H).
+      serviceAccountName: migrate
       automountServiceAccountToken: false
       nodeSelector:
         node-role: apps
