@@ -3856,3 +3856,297 @@ is. The other steps do not talk to the cluster, so they stay on GitHub:
 
 The alternatives (open the API to the internet, a self-hosted runner, deploying from the laptop) are compared in
 "Phase C5a: A problem found first".
+
+## Phase E2: the database migration Job (and the admin user)
+
+Before the new backend pods start, the database must have the new code's tables: `python manage.py migrate`. On
+AWS nobody runs it by hand, so a Kubernetes **Job** does, with the new image, before every rollout. The same Job
+creates the Django admin user on the first deploy of a fresh database.
+
+```text
+deploy (phase F):  delete the old Job ─► apply k8s/jobs/migrate ─► wait until "complete" ─► apply k8s/apps/helpdesk
+                                          migrate && ensure_superuser        │ failed or 5 min:
+                                                                             └─► stop: the old pods keep serving
+```
+
+### What was added
+
+| File                                                            | What                                                                                                                      |
+| --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `k8s/jobs/migrate/kustomization.yaml`                           | the namespace, the labels (`component: migration`), the Job                                                               |
+| `k8s/jobs/migrate/job.yaml`                                     | the Job: the new image, `migrate` then `ensure_superuser`, restricted                                                     |
+| `apps/backend/accounts/management/commands/ensure_superuser.py` | a Django command: create the admin user if it is missing, else nothing                                                    |
+| `apps/backend/tests/test_ensure_superuser.py`                   | 5 tests: creates, normalizes the e-mail, keeps a changed password, fails on a missing variable, never prints the password |
+| `apps/backend/README.md`                                        | the command in the Admin section and the structure                                                                        |
+
+### The decisions
+
+| Decision                     | Chosen                                                                                      | Rejected, and why                                                                                                                                                          |
+| ---------------------------- | ------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Who runs the migration       | a Job, before the rollout, waited for by the deploy                                         | at the start of every backend pod (an entrypoint script): two pods migrate at the same time; a Helm hook: this is Kustomize, there are no hooks                            |
+| Where the Job is             | its own folder, `k8s/jobs/migrate/`                                                         | in `k8s/apps/helpdesk/`: it would be applied together with the new pods (no "before"), and the app's `--prune` would delete it                                             |
+| A Job cannot be changed      | the deploy deletes the old Job, then applies the new one                                    | a new name per release (`migrate-<sha>`): finished Jobs pile up; `ttlSecondsAfterFinished`: the Job (and its logs) could be gone before anyone reads them                  |
+| Retries and time             | `backoffLimit: 1`, `activeDeadlineSeconds: 300`, `restartPolicy: Never`                     | the defaults (6 retries, no deadline): a broken migration retries for minutes and a locked one blocks the deploy for ever                                                  |
+| The admin user               | `ensure_superuser`, a small command of the app, with tests                                  | `createsuperuser --noinput \|\| true`: it fails from the second deploy on, and `\|\| true` would also hide every real error; a SQL insert: skips Django's password hashing |
+| An existing admin            | left unchanged, the password too                                                            | the password reset to the secret's value every deploy: a password changed in the admin site would silently come back                                                       |
+| The admin's password         | only in the Job (`DJANGO_SUPERUSER_PASSWORD` from `app-secrets`)                            | in the server pods too: E1 keeps it out of them                                                                                                                            |
+| The admin's e-mail           | `admin@example.com` in the Job (not secret)                                                 | a real address: the repository is public                                                                                                                                   |
+| The prune                    | the label `app.kubernetes.io/component: migration`, excluded from the app's prune (phase F) | no label of its own: the app's `--prune -l app.kubernetes.io/part-of=helpdesk` would delete the finished Job                                                               |
+| A migration and the old pods | written down as a rule: "expand and contract"                                               | ignoring it: a migration that drops a column breaks the old pods during the rollout                                                                                        |
+
+**Expand and contract:** while the rollout runs, the old pods use the new schema for a minute. So a release only
+**adds** (a new column, a new table); removing what the old code used comes in a **later** release, when no old pod
+is left. The app's current migrations only add, so nothing changes now: it is a rule for the next migrations.
+
+**Logging in to the admin** after a deploy: `https://<CloudFront domain>/api/admin/`, e-mail `admin@example.com`, and
+the password from Secrets Manager (the command is printed by `apply-all.sh`, phase C6).
+
+### How it works
+
+**One command, two steps, stop at the first error:** `sh -c` runs them in order; `&&` starts the second only if the
+first succeeded, and the Job fails with the first failing step's exit code:
+
+```yaml
+command:
+  - sh
+  - -c
+  - python manage.py migrate --noinput && python manage.py ensure_superuser
+```
+
+**Idempotent:** running it twice is the same as running it once. That is what makes it safe before every rollout:
+
+```python
+email = normalize_email(os.environ["DJANGO_SUPERUSER_EMAIL"])
+if User.objects.filter(email=email).exists():
+    self.stdout.write(f"Admin user {email} already exists: unchanged")
+    return
+User.objects.create_superuser(email=email, name=..., password=...)
+```
+
+**Checked before the commit:** `ruff check` and `ruff format --check` on the command and the tests; `kubeconform
+-strict` on the Job. The tests: locally against a throw-away PostgreSQL (the `docker run ... -p 5433:5432` + `TEST_DATABASE_URL` of `apps/backend/README.md`, "Tests"): 5 passed; in CI (`app-backend`) with the other 127.
+
+### The code, with its comments
+
+`k8s/jobs/migrate/kustomization.yaml`
+
+```yaml
+# The database migration, run by the deploy build BEFORE the backend's rollout (phase F):
+#   kubectl -n helpdesk delete job migrate --ignore-not-found       (a Job cannot be changed, only replaced)
+#   kustomize edit set image backend=<ECR registry>/helpdesk/backend:<commit SHA>   (the same image as the rollout)
+#   kubectl apply -k k8s/jobs/migrate
+#   kubectl -n helpdesk wait --for=condition=complete job/migrate --timeout=5m
+# Not in k8s/apps/helpdesk: that folder is applied with --prune, which would delete a finished Job, and the
+# Job must have finished BEFORE the new pods start.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: helpdesk
+
+# part-of: the same app; component: migration, so the app's --prune (phase F) can leave it alone
+# (-l 'app.kubernetes.io/part-of=helpdesk,app.kubernetes.io/component!=migration').
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: helpdesk
+      app.kubernetes.io/component: migration
+    includeSelectors: false
+
+resources:
+  - job.yaml
+```
+
+`k8s/jobs/migrate/job.yaml`
+
+```yaml
+# The database migration and the admin user, before every rollout. With the new image: the new code's migrations.
+# The old pods keep running against the migrated schema until the rollout replaces them, so a migration must not
+# break the old code (add first, remove in a later release: "expand and contract").
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: migrate
+spec:
+  # One retry: a database that was not reachable yet. Twice failed = the deploy stops, the old pods keep serving.
+  backoffLimit: 1
+  # A hanging migration (a lock in the database) is stopped after 5 minutes instead of blocking the deploy.
+  activeDeadlineSeconds: 300
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: migrate
+    spec:
+      # A failed pod stays (for its logs), the Job makes a new one: never restart inside the same pod.
+      restartPolicy: Never
+      serviceAccountName: backend # the backend's identity (k8s/apps/helpdesk): no API token either
+      automountServiceAccountToken: false
+      nodeSelector:
+        node-role: apps
+      securityContext:
+        runAsNonRoot: true # (restricted)
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault # (restricted)
+      containers:
+        - name: migrate
+          image: backend # the deploy sets the real image, the same as the rollout's
+          # Both steps, in this order; the second only if the first succeeded. ensure_superuser does nothing
+          # when the admin already exists (apps/backend/accounts/management/commands/ensure_superuser.py).
+          command:
+            - sh
+            - -c
+            - python manage.py migrate --noinput && python manage.py ensure_superuser
+          envFrom:
+            - configMapRef:
+                name: from-terraform # DB_HOST, DB_PORT, DB_NAME, PGSSLMODE, ... (D1)
+            - secretRef:
+                name: db-credentials # DB_USER, DB_PASSWORD (D2)
+          env:
+            # settings.py needs a secret key to load, even for manage.py
+            - name: DJANGO_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: app-secrets
+                  key: DJANGO_SECRET_KEY
+            # The admin user (not secret): log in at https://<CloudFront domain>/api/admin/ with this e-mail
+            - name: DJANGO_SUPERUSER_EMAIL
+              value: admin@example.com
+            - name: DJANGO_SUPERUSER_NAME
+              value: Admin
+            # The password: only here, not in the server's pods (k8s/apps/helpdesk/deployment.yaml)
+            - name: DJANGO_SUPERUSER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: app-secrets
+                  key: DJANGO_SUPERUSER_PASSWORD
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false # (restricted)
+            capabilities:
+              drop: ["ALL"] # (restricted)
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+```
+
+`apps/backend/accounts/management/commands/ensure_superuser.py`
+
+```python
+"""Create the admin user if it does not exist yet: safe to run before every rollout.
+
+Django's own `createsuperuser --noinput` fails when the user exists, so a deploy that runs it every
+time would either fail from the second release on, or hide the error with `|| true` (and every other
+error with it). This command does nothing when the user is already there: a password changed in the
+admin site is never overwritten.
+
+Reads the same environment variables as `createsuperuser --noinput`:
+DJANGO_SUPERUSER_EMAIL, DJANGO_SUPERUSER_NAME, DJANGO_SUPERUSER_PASSWORD (all required).
+"""
+
+import os
+
+from django.core.management.base import BaseCommand, CommandError
+
+from accounts.models import User, normalize_email
+
+REQUIRED = ("DJANGO_SUPERUSER_EMAIL", "DJANGO_SUPERUSER_NAME", "DJANGO_SUPERUSER_PASSWORD")
+
+
+class Command(BaseCommand):
+    help = "Create the admin user from DJANGO_SUPERUSER_* variables, unless it exists."
+
+    def handle(self, *args, **options):
+        missing = [name for name in REQUIRED if not os.environ.get(name)]
+        if missing:
+            raise CommandError(f"Missing environment variables: {', '.join(missing)}")
+
+        email = normalize_email(os.environ["DJANGO_SUPERUSER_EMAIL"])
+        if User.objects.filter(email=email).exists():
+            self.stdout.write(f"Admin user {email} already exists: unchanged")
+            return
+
+        User.objects.create_superuser(
+            email=email,
+            name=os.environ["DJANGO_SUPERUSER_NAME"],
+            password=os.environ["DJANGO_SUPERUSER_PASSWORD"],
+        )
+        # The e-mail only: the password is never printed (it would end up in the deploy's log)
+        self.stdout.write(self.style.SUCCESS(f"Admin user {email} created"))
+```
+
+`apps/backend/tests/test_ensure_superuser.py`
+
+```python
+"""ensure_superuser: the admin user for the migration Job (k8s/jobs/migrate)."""
+
+from io import StringIO
+
+import pytest
+from django.core.management import CommandError, call_command
+
+from accounts.models import User
+
+pytestmark = pytest.mark.django_db
+
+ENV = {
+    "DJANGO_SUPERUSER_EMAIL": "Admin@Example.com",
+    "DJANGO_SUPERUSER_NAME": "Admin",
+    "DJANGO_SUPERUSER_PASSWORD": "Correct-Horse-42",
+}
+
+
+def run():
+    out = StringIO()
+    call_command("ensure_superuser", stdout=out)
+    return out.getvalue()
+
+
+def test_creates_a_superuser_with_a_normalized_email(monkeypatch):
+    for name, value in ENV.items():
+        monkeypatch.setenv(name, value)
+    output = run()
+    user = User.objects.get(email="admin@example.com")
+    assert user.is_superuser and user.is_staff
+    assert user.check_password("Correct-Horse-42")
+    assert "created" in output
+    # The password never reaches the log
+    assert "Correct-Horse-42" not in output
+
+
+def test_second_run_changes_nothing(monkeypatch):
+    for name, value in ENV.items():
+        monkeypatch.setenv(name, value)
+    run()
+    user = User.objects.get(email="admin@example.com")
+    user.set_password("Changed-In-The-Admin-7")
+    user.save()
+
+    monkeypatch.setenv("DJANGO_SUPERUSER_PASSWORD", "A-New-Secret-Value-9")
+    output = run()
+
+    assert User.objects.filter(email="admin@example.com").count() == 1
+    # A password changed in the admin site is kept
+    assert User.objects.get(email="admin@example.com").check_password("Changed-In-The-Admin-7")
+    assert "unchanged" in output
+
+
+@pytest.mark.parametrize("missing", list(ENV))
+def test_missing_variable_fails(monkeypatch, missing):
+    for name, value in ENV.items():
+        if name != missing:
+            monkeypatch.setenv(name, value)
+    monkeypatch.delenv(missing, raising=False)
+    with pytest.raises(CommandError, match=missing):
+        run()
+    assert not User.objects.exists()
+```

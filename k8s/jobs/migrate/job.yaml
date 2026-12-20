@@ -1,0 +1,79 @@
+# The database migration and the admin user, before every rollout. With the new image: the new code's migrations.
+# The old pods keep running against the migrated schema until the rollout replaces them, so a migration must not
+# break the old code (add first, remove in a later release: "expand and contract").
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: migrate
+spec:
+  # One retry: a database that was not reachable yet. Twice failed = the deploy stops, the old pods keep serving.
+  backoffLimit: 1
+  # A hanging migration (a lock in the database) is stopped after 5 minutes instead of blocking the deploy.
+  activeDeadlineSeconds: 300
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: migrate
+    spec:
+      # A failed pod stays (for its logs), the Job makes a new one: never restart inside the same pod.
+      restartPolicy: Never
+      serviceAccountName: backend # the backend's identity (k8s/apps/helpdesk): no API token either
+      automountServiceAccountToken: false
+      nodeSelector:
+        node-role: apps
+      securityContext:
+        runAsNonRoot: true # (restricted)
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault # (restricted)
+      containers:
+        - name: migrate
+          image: backend # the deploy sets the real image, the same as the rollout's
+          # Both steps, in this order; the second only if the first succeeded. ensure_superuser does nothing
+          # when the admin already exists (apps/backend/accounts/management/commands/ensure_superuser.py).
+          command:
+            - sh
+            - -c
+            - python manage.py migrate --noinput && python manage.py ensure_superuser
+          envFrom:
+            - configMapRef:
+                name: from-terraform # DB_HOST, DB_PORT, DB_NAME, PGSSLMODE, ... (D1)
+            - secretRef:
+                name: db-credentials # DB_USER, DB_PASSWORD (D2)
+          env:
+            # settings.py needs a secret key to load, even for manage.py
+            - name: DJANGO_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: app-secrets
+                  key: DJANGO_SECRET_KEY
+            # The admin user (not secret): log in at https://<CloudFront domain>/api/admin/ with this e-mail
+            - name: DJANGO_SUPERUSER_EMAIL
+              value: admin@example.com
+            - name: DJANGO_SUPERUSER_NAME
+              value: Admin
+            # The password: only here, not in the server's pods (k8s/apps/helpdesk/deployment.yaml)
+            - name: DJANGO_SUPERUSER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: app-secrets
+                  key: DJANGO_SUPERUSER_PASSWORD
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false # (restricted)
+            capabilities:
+              drop: ["ALL"] # (restricted)
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi

@@ -25,6 +25,7 @@ The platform's questions (the cluster, Karpenter, the Gateway, Argo CD...) are i
 13. [Phase D2: External Secrets](#13-phase-d2-external-secrets)
 14. [Phase E1: the backend's manifests](#14-phase-e1-the-backends-manifests)
 15. [Questions asked while building](#15-questions-asked-while-building-not-check-questions)
+16. [Phase E2: the migration Job](#16-phase-e2-the-migration-job)
 
 ---
 
@@ -632,5 +633,48 @@ No: CodeBuild runs commands in a fresh container on demand, like a GitHub Action
 Because of the cluster's API, not the backend. The EKS API accepts only my IP from the internet; its private
 endpoint is reachable only inside the VPC. The deploy must talk to the API (`kubectl apply`), so it runs there. Every
 step that does not talk to the cluster (tests, image build and push, the frontend upload) stays on GitHub Actions.
+
+</details>
+
+## 16. Phase E2: the migration Job
+
+Notes: "Phase E2: the database migration Job (and the admin user)"
+
+**16.1** Why is the migration a separate Job before the rollout, and not a step at the start of every backend pod?
+
+<details><summary>Answer</summary>
+
+Two pods start at the same time: they would run the same migration at the same time. And a pod that migrates at
+start is already part of the rollout: if the migration fails, the new pods crash-loop. A Job runs once, the deploy
+waits for it, and if it fails the rollout never starts: the old pods keep serving.
+
+</details>
+
+**16.2** Why does the deploy delete the old Job before applying the new one?
+
+<details><summary>Answer</summary>
+
+A Job's pod template cannot be changed after creation. Applying the same Job with a new image is refused. Deleting
+and creating it again is the usual way; the finished Job (and its pod's logs) stays until the next deploy.
+
+</details>
+
+**16.3** Why `ensure_superuser`, when Django has `createsuperuser --noinput`?
+
+<details><summary>Answer</summary>
+
+`createsuperuser` fails when the user already exists: from the second deploy on the Job would fail. Hiding that with
+`|| true` would also hide every real error. `ensure_superuser` creates the user only if it is missing and changes
+nothing otherwise: idempotent, so safe before every rollout.
+
+</details>
+
+**16.4** A release drops a column that the old code still reads. What happens during the rollout?
+
+<details><summary>Answer</summary>
+
+The Job migrates first, the old pods keep running for a minute against the new schema, and every request that reads
+that column fails until the rollout has replaced them. The rule: a release only adds; the removal comes in a later
+release ("expand and contract").
 
 </details>
