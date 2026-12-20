@@ -27,6 +27,7 @@ The platform's questions (the cluster, Karpenter, the Gateway, Argo CD...) are i
 15. [Questions asked while building](#15-questions-asked-while-building-not-check-questions)
 16. [Phase E2: the migration Job](#16-phase-e2-the-migration-job)
 17. [Phase E3: a CI check for the manifests](#17-phase-e3-a-ci-check-for-the-manifests)
+18. [Phase F: the deployment](#18-phase-f-the-deployment)
 
 ---
 
@@ -637,6 +638,17 @@ step that does not talk to the cluster (tests, image build and push, the fronten
 
 </details>
 
+**15.4** In phase F, do we save environment variables in the repository itself?
+
+<details><summary>Answer</summary>
+
+No. The repository has only names and expressions. The CodeBuild project's environment variables are computed by
+Terraform at apply time and stored in AWS (the project's settings, the state in S3). The GitHub `production`
+environment's secrets and variables are set by `github-ci-secrets.sh` and stored in GitHub's settings; the workflow
+only names them (`${{ secrets.… }}`, `${{ vars.… }}`). Notes: "Phase F", "Where the values are".
+
+</details>
+
 ## 16. Phase E2: the migration Job
 
 Notes: "Phase E2: the database migration Job (and the admin user)"
@@ -721,5 +733,60 @@ pin changes, in a reviewed commit.
 The pod security rules (the namespace's `restricted` admission refuses the pod in the cluster) and missing objects
 the manifests refer to (`from-terraform`, `db-credentials`). Both need a running cluster: they show in the deploy's
 log, in the live phase.
+
+</details>
+
+## 18. Phase F: the deployment
+
+Notes: "Phase F: the deployment (GitHub Actions → CodeBuild in the VPC, and the frontend)"
+
+**18.1** Why are the backend and the frontend deployed in ONE job?
+
+<details><summary>Answer</summary>
+
+Every job that uses the `production` environment waits for its own approval. In one job a release needs one
+approval, and the order is guaranteed: the frontend starts only if the backend succeeded, so the new UI never calls
+an API that is not there yet.
+
+</details>
+
+**18.2** The CodeBuild build gets only `COMMIT_SHA` from GitHub. Where do the image's address and the repository come
+from, and why not from GitHub?
+
+<details><summary>Answer</summary>
+
+From Terraform: `ECR_REPOSITORY` and `GITHUB_REPOSITORY` are environment variables of the CodeBuild project
+(`deploy.tf`). The image address contains the account ID, which so never travels through GitHub; and a caller cannot
+point the deploy at another image or another repository: the only input is a checked 40-character commit SHA.
+
+</details>
+
+**18.3** Why does `kubectl apply --prune` get an explicit `--prune-allowlist`?
+
+<details><summary>Answer</summary>
+
+Without it kubectl checks its default list of kinds, which includes Secrets: the deploy's Role may not list Secrets
+(D1), so every prune would fail. The allowlist names exactly the app's kinds, which the Role may list and delete.
+
+</details>
+
+**18.4** Why do the files in `assets/` get a one-year cache, but `index.html` `no-cache`?
+
+<details><summary>Answer</summary>
+
+The files in `assets/` have the hash of their content in their name: a new version is a new name, so a cached copy
+is never stale. `index.html` keeps its name and points to the current `assets/` files: the browser must check for a
+new one every time, or it keeps loading the old version.
+
+</details>
+
+**18.5** The rollout fails (the new pods never get ready). What does the user of the app see, and what does the
+deploy do?
+
+<details><summary>Answer</summary>
+
+Nothing changes for the user: with `maxUnavailable: 0` the old pods are removed only after new ones are ready, so
+they keep serving. The build prints the pods and the last events and fails; the GitHub job shows the log and fails;
+the frontend is not uploaded. A human reads the log and decides (fix forward, or `kubectl rollout undo`).
 
 </details>

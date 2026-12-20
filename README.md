@@ -71,9 +71,9 @@ Built **offline first** (phases B-G: code, checked by CI and local tools, no AWS
       and the CI learn the new root
 - [ ] **D. Secrets in the cluster:** the External Secrets Operator with a Pod Identity role that may read only this
       project's secrets
-- [ ] **E. Manifests** (Kustomize): namespace, ConfigMap, ExternalSecret, migration Job, Deployment, Service,
+- [x] **E. Manifests** (Kustomize): namespace, ConfigMap, ExternalSecret, migration Job, Deployment, Service,
       HTTPRoute, PodDisruptionBudget, HPA; checked in CI without a cluster
-- [ ] **F. Deployment** from GitHub Actions: migrate, roll out, upload the frontend, invalidate the cache
+- [x] **F. Deployment** from GitHub Actions: migrate, roll out, upload the frontend, invalidate the cache
 - [ ] **G. Observability for the app:** a Grafana dashboard from its logs (requests, errors, latency)
 - [ ] **H. Live test:** build, push, deploy, use it in the browser, try to bypass CloudFront, read the logs, tear
       down, read the bill
@@ -166,13 +166,13 @@ gateway, observability on, GitOps off, one ECR repository (`backend`), the Gatew
 
 ## CI/CD
 
-| Workflow              | When                                         | What                                                                                                                                                                                                  |
-| --------------------- | -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `app-ci.yml`          | every pull request                           | `app-backend`: ruff, pytest on PostgreSQL 18, the image build; `app-frontend`: type check, ESLint, Vitest, build; `k8s-manifests`: the Kustomize folders against the Kubernetes schemas (kubeconform) |
-| `terraform-pr.yml`    | every pull request                           | the template's: Terraform format and validation, the Helm charts, workflow lint, the plan                                                                                                             |
-| `terraform-apply.yml` | by hand, with approval                       | the template's: applies the infra root                                                                                                                                                                |
-| `app-backend.yml`     | merge to `main` that changes `apps/backend/` | calls `ecr-push.yml`: the backend image to ECR as `helpdesk/backend:<git sha>` (skipped until the live phase)                                                                                         |
-| `ecr-push.yml`        | called, or by hand                           | the template's: builds and pushes an image with OIDC                                                                                                                                                  |
+| Workflow              | When                                                       | What                                                                                                                                                                                                  |
+| --------------------- | ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `app-ci.yml`          | every pull request                                         | `app-backend`: ruff, pytest on PostgreSQL 18, the image build; `app-frontend`: type check, ESLint, Vitest, build; `k8s-manifests`: the Kustomize folders against the Kubernetes schemas (kubeconform) |
+| `terraform-pr.yml`    | every pull request                                         | the template's: Terraform format and validation, the Helm charts, workflow lint, the plan                                                                                                             |
+| `terraform-apply.yml` | by hand, with approval                                     | the template's: applies the infra root                                                                                                                                                                |
+| `deploy.yml`          | merge to `main` that changes `apps/` or `k8s/`, or by hand | the image (`ecr-push.yml`), then ONE approval: the backend through CodeBuild in the VPC (migration, rollout), the frontend to S3 + CloudFront (skipped until the live phase)                          |
+| `ecr-push.yml`        | called, or by hand                                         | the template's: builds and pushes an image with OIDC                                                                                                                                                  |
 
 All seven checks are required by the ruleset `protect-main` (`scripts/github-setup.sh`). Dependabot watches the
 actions, the Terraform providers, the backend (`uv`), the frontend (`npm`) and the images, and opens pull

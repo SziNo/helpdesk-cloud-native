@@ -18,6 +18,13 @@ locals {
 
   # The project's ARN, built from its name: the role's trust needs it before the project exists.
   deploy_project_arn = "arn:aws:codebuild:${var.region}:${local.account_id}:project/${local.deploy_name}"
+
+  # The repository the build fetches the manifests from (public: no credentials), read from the OIDC subject
+  # "repo:<owner>@<owner id>/<name>@<repo id>": regex() returns the two captured parts, join() makes <owner>/<name>.
+  github_repository = join("/", regex("^repo:([^@/]+)@[0-9]+/([^@/]+)@[0-9]+$", var.github_oidc_subject_prefix))
+
+  # The backend's image repository (terraform/infra makes <project>/<app>); the tag is the commit SHA (ecr-push.yml).
+  ecr_repository = "${local.account_id}.dkr.ecr.${var.region}.amazonaws.com/${var.project_name}/backend"
 }
 
 # ---------- The network: the build's firewall, and a door into the API ----------
@@ -188,6 +195,19 @@ resource "aws_codebuild_project" "deploy" {
     environment_variable {
       name  = "KUBECTL_VERSION"
       value = var.kubectl_version
+    }
+
+    # Where the manifests come from (phase F): git fetch of exactly COMMIT_SHA from this public repository.
+    environment_variable {
+      name  = "GITHUB_REPOSITORY"
+      value = local.github_repository
+    }
+
+    # Where the image is (phase F): <registry>/<project>/backend, tagged with COMMIT_SHA by ecr-push.yml.
+    # Set here, not by the caller: the account ID never travels through GitHub.
+    environment_variable {
+      name  = "ECR_REPOSITORY"
+      value = local.ecr_repository
     }
   }
 

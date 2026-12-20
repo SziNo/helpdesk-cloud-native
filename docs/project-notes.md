@@ -4184,7 +4184,9 @@ the deploy creates the pods; a missing field shows in the deploy's log in phase 
 exist (`from-terraform`, `db-credentials`): only a running cluster knows that.
 
 **The order of the merge, again** (question 1.2): the workflow on `main` first, then `./scripts/github-setup.sh`,
-which makes `k8s-manifests` required. In the other order every open pull request would wait for a check that no
+which makes `k8s-manifests` required. **Result (pull request #25):** after the merge the script updated the ruleset,
+and `gh api repos/SziNo/helpdesk-cloud-native/rulesets/29887227 --jq '.rules[] | select(.type=="required_status_checks") | .parameters.required_status_checks[].context'`
+listed the seven checks, `k8s-manifests` among them. In the other order every open pull request would wait for a check that no
 workflow on its branch produces.
 
 ### How it works
@@ -4263,4 +4265,491 @@ k8s/jobs/migrate ──┘                              └─ CRDs catalog at a
 
  # ---------- Preconditions ----------
  require_tools gh jq git
+```
+
+## Phase F: the deployment (GitHub Actions → CodeBuild in the VPC, and the frontend)
+
+Everything built so far comes together here. After a merge that changes the app or its manifests:
+
+```text
+merge to main (apps/** or k8s/**), or "Run workflow" by hand
+  │
+  ├─ job image (no approval) ─ ecr-push.yml: helpdesk/backend:<commit SHA> to ECR (skipped if already there)
+  │
+  └─ job deploy ── waits for MY APPROVAL (environment production: a reviewer, only main)
+        │
+        ├─ backend: role gha-deploy ─► codebuild:StartBuild(COMMIT_SHA) ─► CodeBuild in the private subnets:
+        │             git fetch COMMIT_SHA ─► overlays with the image ─► migration Job (wait) ─► kubectl apply --prune
+        │             ─► rollout status ─► the build's log shown in the GitHub job; any failure stops everything
+        │
+        └─ frontend (only after the backend succeeded): npm ci + build ─► role gha-frontend ─► S3 (two cache
+                      rules) ─► CloudFront invalidation
+```
+
+### What was added or changed
+
+| File                                 | What                                                                                                           |
+| ------------------------------------ | -------------------------------------------------------------------------------------------------------------- |
+| `.github/workflows/deploy.yml`       | new: the image job (the template's `ecr-push.yml`), the deploy job (backend, then frontend), one approval      |
+| `.github/workflows/app-backend.yml`  | deleted: the image is now the first job of `deploy.yml` (two workflows would build the same image)             |
+| `terraform/app/codebuild/deploy.yml` | the real steps: fetch, overlays, migration, apply with prune, rollout (C5b had only a connection check)        |
+| `terraform/app/deploy.tf`            | two environment variables of the build: `GITHUB_REPOSITORY`, `ECR_REPOSITORY` (both computed, no new variable) |
+| `scripts/github-ci-secrets.sh`       | copies the app root's outputs to the `production` environment; `--disable` deletes them                        |
+| `scripts/apply-all.sh`               | after the app root's apply, offers to run `github-ci-secrets.sh` again                                         |
+| `README.md`                          | the CI/CD table; E and F ticked in the roadmap                                                                 |
+
+### The decisions
+
+| Decision                        | Chosen                                                                                                     | Rejected, and why                                                                                                                                                     |
+| ------------------------------- | ---------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Approvals                       | **one** job for backend and frontend: one approval per release                                             | two jobs with `environment: production`: GitHub asks for an approval per job, two clicks for one release                                                              |
+| The order                       | backend first, frontend only if the backend succeeded                                                      | frontend first or in parallel: for a minute the new UI could call an API that is not there yet                                                                        |
+| The image                       | the first job of the deploy, `app-backend.yml` deleted                                                     | both: two workflows building the same image on the same merge; a deploy that does not wait for its own image                                                          |
+| The build's input               | `COMMIT_SHA` only, checked by a regex; everything else from Terraform (`deploy.tf`)                        | the image URI from GitHub: the account ID would travel through GitHub, and a caller could point the deploy at any image                                               |
+| Where the manifests come from   | `git fetch` of exactly `COMMIT_SHA` from the public repository, inside the build                           | a CodeBuild GitHub source: needs a GitHub connection (a token) for a public repository; an artifact uploaded by GitHub: an S3 bucket and rights for it, for 10 files  |
+| Setting the image               | two overlays written in the build (`images:` of Kustomize), never committed                                | `kustomize edit set image`: one more binary to download and pin; `sed` on the rendered YAML: breaks silently when the YAML changes                                    |
+| Waiting for the migration       | a loop on the Job's `Complete` / `Failed` conditions, then its log; a failure stops before the rollout     | `kubectl wait --for=condition=complete`: it waits for "complete" only, so a failed Job is noticed only at the timeout                                                 |
+| `--prune`                       | with the labels **and** an explicit `--prune-allowlist` of the app's kinds                                 | the default list: it includes Secrets, which the deploy's Role may not list (D1), so every prune would fail; no prune: a manifest deleted from git would stay running |
+| A failed rollout                | stop, print the pods and the last events; the old pods keep serving (`maxUnavailable: 0`)                  | an automatic `kubectl rollout undo`: hides the failure; a human decides after reading the log                                                                         |
+| Frontend caching                | `assets/` (hashed names): a year, immutable; everything else (`index.html`): `no-cache`; invalidation `/*` | one rule for all: either the old `index.html` stays cached, or the hashed files are downloaded again on every visit                                                   |
+| Old frontend files              | `assets/` without `--delete`                                                                               | `--delete` everywhere: a browser that still has the old `index.html` would get a 403 for the old JS file                                                              |
+| Where the values live in GitHub | **environment** secrets/variables of `production`, set by `github-ci-secrets.sh` from the outputs          | repository secrets: any workflow could read them; typed by hand: the values change with every build of the lab                                                        |
+| Concurrency                     | one deploy at a time, `cancel-in-progress: false`                                                          | cancelling: a deploy stopped halfway (after the migration, before the rollout) is worse than waiting                                                                  |
+| A deploy without a change       | `workflow_dispatch` (Actions tab): deploys the current `main` again                                        | an empty commit: history noise for an operational action                                                                                                              |
+
+**Not in this phase (open points):** an automatic smoke check after the deploy (curl the CloudFront URL); restarting
+the pods when RDS rotates the password (D2); `kubectl apply --prune` is deprecated in favour of ApplySets, still alpha
+in kubectl: revisited when they are stable.
+
+### How it works
+
+**From GitHub to the cluster without opening the API:** the GitHub job's role may only start and watch the build
+(C5b); the build's role may only reach the cluster; the cluster lets the build's group touch only the app's kinds in
+`helpdesk` (D1). Three narrow rights in a row instead of one wide one.
+
+**The overlay** (written in the build for `app` and `migrate`, never in git): the base folder plus the image of
+this commit. Kustomize puts the image into every container named `backend`:
+
+```yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../k8s/apps/helpdesk
+images:
+  - name: backend
+    newName: <account>.dkr.ecr.<region>.amazonaws.com/helpdesk/backend # ECR_REPOSITORY, from Terraform
+    newTag: <COMMIT_SHA>
+```
+
+**The prune, narrowed twice:** by the labels (only the app's objects, not the migration Job, not Terraform's
+ConfigMap and Secrets, which carry no `part-of` label) and by the kinds:
+
+```bash
+kubectl apply -k src/.deploy/app --prune \
+  -l 'app.kubernetes.io/part-of=helpdesk,app.kubernetes.io/component!=migration' \
+  --prune-allowlist=core/v1/Service --prune-allowlist=core/v1/ServiceAccount \
+  --prune-allowlist=apps/v1/Deployment --prune-allowlist=policy/v1/PodDisruptionBudget \
+  --prune-allowlist=gateway.networking.k8s.io/v1/HTTPRoute
+```
+
+**The frontend's two cache rules:**
+
+| Files                             | `Cache-Control`                       | Why                                                                                       |
+| --------------------------------- | ------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `assets/index-3f2c1ab.js` and co. | `public, max-age=31536000, immutable` | the name changes with the content: a cached copy can never be stale                       |
+| `index.html`, `favicon.ico`, ...  | `no-cache`                            | the browser checks for a new version every time; `index.html` points to the new `assets/` |
+
+**Checked before the commit:** `actionlint` and `zizmor` on the workflows (no findings; the two known ignores of B4);
+`shellcheck` on the scripts; the buildspec's shell steps run with a fake `kubectl` (the overlay is written as above,
+the wait loop stops at `Complete`); `terraform validate`. The real test is the live phase (H).
+
+### Where the values are (a question asked during phase F)
+
+"Environment" means two different things here: the **environment variables** of the CodeBuild project (like
+`export ECR_REPOSITORY=...` before the build starts), and a GitHub **environment**: a deploy target (`production`)
+with its reviewer, its branch rule, its secrets and variables. Neither puts a real value into the repository:
+
+| What                                                              | In the repository (public)       | Where the real value is                                                              |
+| ----------------------------------------------------------------- | -------------------------------- | ------------------------------------------------------------------------------------ |
+| `ECR_REPOSITORY`, `GITHUB_REPOSITORY`                             | the expression in `deploy.tf`    | the CodeBuild project's settings (AWS) and the Terraform state (S3), after the apply |
+| `CLUSTER_NAME`, `APP_NAMESPACE`, `KUBECTL_VERSION`                | a reference (`var.…`, `local.…`) | the CodeBuild project (AWS); from the local, git-ignored tfvars                      |
+| `AWS_ROLE_DEPLOY_ARN`, `AWS_ROLE_FRONTEND_ARN`, `FRONTEND_BUCKET` | only the name, in `deploy.yml`   | GitHub: secrets of the `production` environment (encrypted, `***` in the logs)       |
+| `DEPLOY_PROJECT_NAME`, `CLOUDFRONT_DISTRIBUTION_ID`               | only the name                    | GitHub: variables of the `production` environment                                    |
+| `COMMIT_SHA`                                                      | nowhere                          | given by GitHub on every run (`github.sha`): public anyway                           |
+| the overlay with the full image address                           | nowhere                          | only in the build's temporary folder, never committed                                |
+
+The same pattern as everywhere in the project: the repository has the **logic** (where a value comes from), the
+**values** stay where they belong.
+
+### The code, with its comments
+
+`.github/workflows/deploy.yml`
+
+```yaml
+# The deployment: after every merge that changes the app or its manifests, or by hand (Actions tab).
+#   1. image:  the backend image of this commit to ECR (the template's ecr-push.yml; skipped if already there)
+#   2. deploy: one job, ONE approval (environment production):
+#        backend:  start the CodeBuild build inside the VPC (migration Job, kubectl apply, rollout) and follow it
+#        frontend: build the React app, upload it to the private bucket, refresh CloudFront's cache
+# Off (skipped, grey) while vars.CI_AWS_ENABLED is not 'true': nothing runs in AWS.
+# Replaces app-backend.yml (phase B4): the image is now the first step of the deploy.
+name: deploy
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - apps/**
+      - k8s/**
+      - .github/workflows/deploy.yml
+      - .github/workflows/ecr-push.yml
+  # By hand: deploys the current main again (e.g. after a new build of the lab, when nothing changed in git)
+  workflow_dispatch:
+
+permissions: {}
+
+# One deploy at a time, in order: a newer merge waits for the running deploy instead of cancelling it halfway.
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+jobs:
+  # ---------- 1. The image of this commit ----------
+  image:
+    permissions:
+      contents: read
+      id-token: write # passed on to ecr-push.yml: the OIDC token for AWS
+    # zizmor (self-repository, low) suggests GitHub's newer `$/` form; `./` means the same (B4).
+    uses: ./.github/workflows/ecr-push.yml # zizmor: ignore[self-repository]
+    with:
+      app: backend
+    secrets:
+      # A repository secret: ecr-push runs without an environment (its role trusts ...:ref:refs/heads/main).
+      AWS_ROLE_ECR_PUSH_ARN: ${{ secrets.AWS_ROLE_ECR_PUSH_ARN }} # zizmor: ignore[secrets-outside-env]
+
+  # ---------- 2. Backend and frontend, after one approval ----------
+  deploy:
+    needs: image
+    if: vars.CI_AWS_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    # The approval gate (a required reviewer, only main) AND the OIDC subject the two deploy roles trust
+    # (...:environment:production, terraform/app/iam.tf). Its secrets are readable only by this job.
+    environment: production
+    permissions:
+      contents: read # the checkout (the frontend's source)
+      id-token: write # the OIDC token for AWS
+    steps:
+      # ----- backend: start the build in the VPC, follow it, show its log -----
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_DEPLOY_ARN }} # may only start and watch the build (deploy.tf)
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: gha-deploy-${{ github.run_id }}
+          mask-aws-account-id: true
+
+      - name: backend - the deploy build inside the VPC
+        env:
+          PROJECT: ${{ vars.DEPLOY_PROJECT_NAME }} # helpdesk-deploy (environment variable of production)
+          SHA: ${{ github.sha }} # the build's only input
+        run: |
+          build_id=$(aws codebuild start-build --project-name "$PROJECT" \
+            --environment-variables-override "name=COMMIT_SHA,value=$SHA,type=PLAINTEXT" \
+            --query build.id --output text)
+          echo "CodeBuild build: $build_id"
+
+          # Every 15 s until the build is no longer running (the project's timeout is 20 minutes)
+          while true; do
+            status=$(aws codebuild batch-get-builds --ids "$build_id" --query 'builds[0].buildStatus' --output text)
+            [ "$status" != "IN_PROGRESS" ] && break
+            sleep 15
+          done
+
+          # The build's log, here in the job (the role may read only this log group)
+          group=$(aws codebuild batch-get-builds --ids "$build_id" --query 'builds[0].logs.groupName' --output text)
+          stream=$(aws codebuild batch-get-builds --ids "$build_id" --query 'builds[0].logs.streamName' --output text)
+          echo "::group::the build's log"
+          aws logs get-log-events --log-group-name "$group" --log-stream-name "$stream" --start-from-head \
+            --output json | jq -r '.events[].message'
+          echo "::endgroup::"
+
+          echo "### Backend: $status" >> "$GITHUB_STEP_SUMMARY"
+          [ "$status" = "SUCCEEDED" ] || { echo "::error::the deploy build ended with $status"; exit 1; }
+
+      # ----- frontend: build, upload, refresh the cache -----
+      # Only after the backend is out: the new UI always meets the new API.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: apps/frontend/.nvmrc
+          package-manager-cache: false
+
+      - name: frontend - build
+        working-directory: apps/frontend
+        run: |
+          npm ci
+          npm run build
+
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_FRONTEND_ARN }} # this bucket and this distribution only (iam.tf)
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: gha-frontend-${{ github.run_id }}
+          mask-aws-account-id: true
+
+      - name: frontend - upload and refresh CloudFront
+        working-directory: apps/frontend
+        env:
+          BUCKET: ${{ secrets.FRONTEND_BUCKET }} # a secret: its name has the account ID in it
+          DISTRIBUTION: ${{ vars.CLOUDFRONT_DISTRIBUTION_ID }}
+        run: |
+          # The hashed files (assets/index-3f2c1ab.js): a new content is a new name, so they may be cached for a year.
+          # No --delete here: a browser that still has the old index.html can still load the old files.
+          aws s3 sync dist/assets "s3://$BUCKET/assets" --cache-control "public, max-age=31536000, immutable"
+          # Everything else (index.html, favicon...): asked again every time (no-cache = check before using).
+          # --delete removes what left the build, except the assets (excluded, so untouched).
+          aws s3 sync dist "s3://$BUCKET" --exclude "assets/*" --delete --cache-control "no-cache"
+          # Drop what the edge locations have cached of the old version. One path pattern: one of the free 1000/month.
+          aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION" --paths "/*" \
+            --query Invalidation.Id --output text
+          echo "### Frontend: uploaded, cache refreshed" >> "$GITHUB_STEP_SUMMARY"
+```
+
+`terraform/app/codebuild/deploy.yml` (whole: the real steps)
+
+```yaml
+# The backend deploy, run by CodeBuild INSIDE the VPC: it reaches the EKS API through the private endpoint.
+# Started by .github/workflows/deploy.yml after the image of the commit is in ECR. The steps (phase F):
+#   1. the manifests of exactly COMMIT_SHA, from GitHub
+#   2. two small overlays that set the image (ECR_REPOSITORY:COMMIT_SHA)
+#   3. the migration Job: the old one out, the new one in, wait for its result
+#   4. the app: apply, prune what left git, wait for the rollout
+# Any failing command stops the build: a failed migration never reaches step 4, and maxUnavailable: 0 keeps the
+# old pods serving if the rollout fails.
+#
+# Input (an environment override from the GitHub workflow): COMMIT_SHA, the commit to deploy. Nothing else.
+# Set by Terraform (deploy.tf): CLUSTER_NAME, APP_NAMESPACE, KUBECTL_VERSION, GITHUB_REPOSITORY, ECR_REPOSITORY.
+# Set by CodeBuild: AWS_REGION.
+version: 0.2
+
+env:
+  shell: bash
+
+phases:
+  install:
+    commands:
+      # kubectl at the version the tfvars pin (within one minor version of the cluster), checked against its
+      # published SHA-256: a changed or broken download stops the build.
+      - curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+      - curl -fsSLo /tmp/kubectl.sha256 "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl.sha256"
+      - echo "$(cat /tmp/kubectl.sha256)  /usr/local/bin/kubectl" | sha256sum --check
+      - chmod +x /usr/local/bin/kubectl
+
+  pre_build:
+    commands:
+      # The only input from outside: exactly 40 hex characters, or the build stops here.
+      - '[[ "${COMMIT_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || { echo "COMMIT_SHA must be a full commit SHA"; exit 1; }'
+      # kubeconfig for the build's own role (the access entry of deploy.tf, the Role of namespace.tf)
+      - aws eks update-kubeconfig --name "$CLUSTER_NAME" --region "$AWS_REGION"
+      # 1. The manifests of exactly this commit. A public repository: no credentials. A shallow fetch of one commit.
+      - git init --quiet src
+      - git -C src fetch --quiet --depth 1 "https://github.com/${GITHUB_REPOSITORY}.git" "$COMMIT_SHA"
+      - git -C src checkout --quiet FETCH_HEAD
+      # 2. Two overlays, written here and never committed: the base folders + the image of this commit.
+      #    (kubectl kustomize can render but not edit; an overlay needs no extra tool.)
+      - |
+        for target in app:k8s/apps/helpdesk migrate:k8s/jobs/migrate; do
+          name=${target%%:*}
+          base=${target#*:}
+          mkdir -p "src/.deploy/$name"
+          cat > "src/.deploy/$name/kustomization.yaml" <<EOF
+        apiVersion: kustomize.config.k8s.io/v1beta1
+        kind: Kustomization
+        resources:
+          - ../../$base
+        images:
+          - name: backend
+            newName: $ECR_REPOSITORY
+            newTag: $COMMIT_SHA
+        EOF
+        done
+
+  build:
+    commands:
+      # 3. The migration Job. A Job cannot be changed, only replaced: the old one out first.
+      - kubectl -n "$APP_NAMESPACE" delete job migrate --ignore-not-found --wait=true
+      - kubectl apply -k src/.deploy/migrate
+      # Wait for Complete or Failed (backoffLimit 1, activeDeadlineSeconds 300: at most ~5 minutes), every 5 s.
+      - |
+        condition() { # condition Complete|Failed -> "True" when the Job has that condition
+          kubectl -n "$APP_NAMESPACE" get job migrate \
+            -o jsonpath="{.status.conditions[?(@.type==\"$1\")].status}"
+        }
+        result=""
+        for _ in $(seq 1 70); do
+          if [ "$(condition Complete)" = "True" ]; then result=complete; break; fi
+          if [ "$(condition Failed)" = "True" ]; then result=failed; break; fi
+          sleep 5
+        done
+        kubectl -n "$APP_NAMESPACE" logs job/migrate --all-containers || true
+        if [ "$result" != "complete" ]; then
+          echo "The migration did not complete (${result:-timeout}): no rollout, the old pods keep serving."
+          exit 1
+        fi
+      # 4. The app. --prune deletes what left git, but only: objects with these labels (not the migration Job,
+      #    not Terraform's ConfigMap and Secrets, which have none), of the kinds listed (the deploy's Role may list
+      #    exactly these; the default list has Secrets, which it may not read).
+      - >-
+        kubectl apply -k src/.deploy/app --prune
+        -l 'app.kubernetes.io/part-of=helpdesk,app.kubernetes.io/component!=migration'
+        --prune-allowlist=core/v1/Service
+        --prune-allowlist=core/v1/ServiceAccount
+        --prune-allowlist=apps/v1/Deployment
+        --prune-allowlist=policy/v1/PodDisruptionBudget
+        --prune-allowlist=gateway.networking.k8s.io/v1/HTTPRoute
+      # The rollout: a new pod first, an old one goes only when the new one is ready (maxUnavailable: 0).
+      # On a failure: the pods and the latest events in the log, then stop (the old pods keep serving).
+      - |
+        if ! kubectl -n "$APP_NAMESPACE" rollout status deployment/backend --timeout=5m; then
+          kubectl -n "$APP_NAMESPACE" get pods -o wide
+          kubectl -n "$APP_NAMESPACE" get events --sort-by=.lastTimestamp | tail -20
+          exit 1
+        fi
+      - echo "Deployed ${COMMIT_SHA}"
+```
+
+`terraform/app/deploy.tf` (the change)
+
+```diff
+--- before
++++ after
+@@ -18,6 +18,13 @@
+
+   # The project's ARN, built from its name: the role's trust needs it before the project exists.
+   deploy_project_arn = "arn:aws:codebuild:${var.region}:${local.account_id}:project/${local.deploy_name}"
++
++  # The repository the build fetches the manifests from (public: no credentials), read from the OIDC subject
++  # "repo:<owner>@<owner id>/<name>@<repo id>": regex() returns the two captured parts, join() makes <owner>/<name>.
++  github_repository = join("/", regex("^repo:([^@/]+)@[0-9]+/([^@/]+)@[0-9]+$", var.github_oidc_subject_prefix))
++
++  # The backend's image repository (terraform/infra makes <project>/<app>); the tag is the commit SHA (ecr-push.yml).
++  ecr_repository = "${local.account_id}.dkr.ecr.${var.region}.amazonaws.com/${var.project_name}/backend"
+ }
+
+ # ---------- The network: the build's firewall, and a door into the API ----------
+@@ -189,6 +196,19 @@
+       name  = "KUBECTL_VERSION"
+       value = var.kubectl_version
+     }
++
++    # Where the manifests come from (phase F): git fetch of exactly COMMIT_SHA from this public repository.
++    environment_variable {
++      name  = "GITHUB_REPOSITORY"
++      value = local.github_repository
++    }
++
++    # Where the image is (phase F): <registry>/<project>/backend, tagged with COMMIT_SHA by ecr-push.yml.
++    # Set here, not by the caller: the account ID never travels through GitHub.
++    environment_variable {
++      name  = "ECR_REPOSITORY"
++      value = local.ecr_repository
++    }
+   }
+
+   # Inside the VPC: the private subnets (out through the NAT), with the security group above.
+```
+
+`scripts/github-ci-secrets.sh` (the change)
+
+```diff
+--- before
++++ after
+@@ -14,12 +14,18 @@
+ #   Environment secrets of `production` (only the approved apply job can read them):
+ #     AWS_ROLE_APPLY_ARN, STATE_BUCKET, INFRA_TFVARS
+ #   Repository variables: INFRA_TFVARS_SHA256 (the hash of the uploaded tfvars), CI_AWS_ENABLED
++#   The app's deploy (only once terraform/app is applied: run this script again after it; apply-all.sh offers it):
++#     environment secrets of `production`: AWS_ROLE_DEPLOY_ARN, AWS_ROLE_FRONTEND_ARN, FRONTEND_BUCKET
++#     environment variables of `production`: DEPLOY_PROJECT_NAME, CLOUDFRONT_DISTRIBUTION_ID
+ # ==========================================================================================
+ source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
+
+ ENVIRONMENT="production"
+ REPO_SECRETS=(AWS_ROLE_PLAN_ARN AWS_ROLE_ECR_PUSH_ARN STATE_BUCKET INFRA_TFVARS)
+ ENV_SECRETS=(AWS_ROLE_APPLY_ARN STATE_BUCKET INFRA_TFVARS)
++# The app's deploy (.github/workflows/deploy.yml): environment-level, so only the approved deploy job reads them
++APP_ENV_SECRETS=(AWS_ROLE_DEPLOY_ARN AWS_ROLE_FRONTEND_ARN FRONTEND_BUCKET)
++APP_ENV_VARIABLES=(DEPLOY_PROJECT_NAME CLOUDFRONT_DISTRIBUTION_ID)
+
+ require_tools gh jq git terraform
+ require_gh
+@@ -47,6 +53,13 @@
+     fi
+   done
+   gh variable delete INFRA_TFVARS_SHA256 --repo "$REPO" 2> /dev/null && info "deleted INFRA_TFVARS_SHA256" || true
++  for secret in "${APP_ENV_SECRETS[@]}"; do
++    gh secret delete "$secret" --env "$ENVIRONMENT" --repo "$REPO" 2> /dev/null && info "deleted $secret ($ENVIRONMENT)" || true
++  done
++  for variable in "${APP_ENV_VARIABLES[@]}"; do
++    gh variable delete "$variable" --env "$ENVIRONMENT" --repo "$REPO" 2> /dev/null \
++      && info "deleted $variable ($ENVIRONMENT)" || true
++  done
+   exit 0
+ fi
+ [ $# -eq 0 ] || fail "unknown argument: $1 (only --disable is allowed)"
+@@ -78,6 +91,22 @@
+ gh secret set STATE_BUCKET       --env "$ENVIRONMENT" --repo "$REPO" --body "$bucket"
+ gh secret set INFRA_TFVARS       --env "$ENVIRONMENT" --repo "$REPO" < "$tfvars"
+
++# ---------- The app's deploy: only if terraform/app has been applied (its outputs exist) ----------
++# The values change with every build of the lab (new ARNs, a new bucket, a new distribution), so they are copied
++# again every time, like the infra ones.
++if app_outputs=$(tf app output -json 2> /dev/null) && [ -n "$(jq -r '.github_deploy_role_arn.value // empty' <<< "$app_outputs")" ]; then
++  app_output() { jq -r --arg name "$1" '.[$name].value' <<< "$app_outputs"; }
++  log "The app's deploy (terraform/app outputs): secrets and variables of '$ENVIRONMENT'"
++  gh secret set AWS_ROLE_DEPLOY_ARN   --env "$ENVIRONMENT" --repo "$REPO" --body "$(app_output github_deploy_role_arn)"
++  gh secret set AWS_ROLE_FRONTEND_ARN --env "$ENVIRONMENT" --repo "$REPO" --body "$(app_output github_frontend_role_arn)"
++  gh secret set FRONTEND_BUCKET       --env "$ENVIRONMENT" --repo "$REPO" --body "$(app_output frontend_bucket_name)"
++  gh variable set DEPLOY_PROJECT_NAME --env "$ENVIRONMENT" --repo "$REPO" --body "$(app_output deploy_project_name)"
++  gh variable set CLOUDFRONT_DISTRIBUTION_ID --env "$ENVIRONMENT" --repo "$REPO" \
++    --body "$(app_output cloudfront_distribution_id)"
++else
++  info "terraform/app has no outputs (not applied yet): the deploy gets its values when this script runs after it"
++fi
++
+ # The hash of the uploaded file: scripts compare it with the local file (check_ci_tfvars_copy in common.sh)
+ gh variable set INFRA_TFVARS_SHA256 --repo "$REPO" --body "$(tfvars_hash)"
+
+@@ -89,4 +118,5 @@
+ log "Result"
+ echo "Repository secrets:";          gh secret list --repo "$REPO"
+ echo "Environment secrets ($ENVIRONMENT):"; gh secret list --env "$ENVIRONMENT" --repo "$REPO"
++echo "Environment variables ($ENVIRONMENT):"; gh variable list --env "$ENVIRONMENT" --repo "$REPO"
+ echo "Variables:";                   gh variable list --repo "$REPO"
+\ No newline at end of file
+```
+
+`scripts/apply-all.sh` (the change)
+
+```diff
+--- before
++++ after
+@@ -209,6 +209,14 @@
+   info "the app root takes 20-30 minutes: RDS ~10, the CloudFront distribution and its VPC origin 10-15"
+   tf_apply app
+   info "elapsed: $(elapsed)"
++
++  # The deploy workflow needs this root's outputs (its roles, the bucket, the distribution, the CodeBuild project):
++  # github-ci-secrets.sh copies them to the production environment. Step 3 ran before this root existed.
++  if command -v gh > /dev/null && confirm "Connect the app's deploy to GitHub now (scripts/github-ci-secrets.sh again)?"; then
++    "$SCRIPT_DIR/github-ci-secrets.sh"
++  else
++    info "later: ./scripts/github-ci-secrets.sh (once terraform/app is applied it also sets the deploy's values)"
++  fi
+ fi
+
+ # ---------- 6. Summary ----------
 ```

@@ -209,6 +209,14 @@ if [ "$with_app" = true ]; then
   info "the app root takes 20-30 minutes: RDS ~10, the CloudFront distribution and its VPC origin 10-15"
   tf_apply app
   info "elapsed: $(elapsed)"
+
+  # The deploy workflow needs this root's outputs (its roles, the bucket, the distribution, the CodeBuild project):
+  # github-ci-secrets.sh copies them to the production environment. Step 3 ran before this root existed.
+  if command -v gh > /dev/null && confirm "Connect the app's deploy to GitHub now (scripts/github-ci-secrets.sh again)?"; then
+    "$SCRIPT_DIR/github-ci-secrets.sh"
+  else
+    info "later: ./scripts/github-ci-secrets.sh (once terraform/app is applied it also sets the deploy's values)"
+  fi
 fi
 
 # ---------- 6. Summary ----------
