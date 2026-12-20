@@ -26,6 +26,7 @@ The platform's questions (the cluster, Karpenter, the Gateway, Argo CD...) are i
 14. [Phase E1: the backend's manifests](#14-phase-e1-the-backends-manifests)
 15. [Questions asked while building](#15-questions-asked-while-building-not-check-questions)
 16. [Phase E2: the migration Job](#16-phase-e2-the-migration-job)
+17. [Phase E3: a CI check for the manifests](#17-phase-e3-a-ci-check-for-the-manifests)
 
 ---
 
@@ -676,5 +677,49 @@ nothing otherwise: idempotent, so safe before every rollout.
 The Job migrates first, the old pods keep running for a minute against the new schema, and every request that reads
 that column fails until the rollout has replaced them. The rule: a release only adds; the removal comes in a later
 release ("expand and contract").
+
+</details>
+
+## 17. Phase E3: a CI check for the manifests
+
+Notes: "Phase E3: a CI check for the manifests (kubeconform)"
+
+**17.1** Why does the check validate the output of `kubectl kustomize`, not the YAML files one by one?
+
+<details><summary>Answer</summary>
+
+The deploy applies the rendered output: the namespace, the common labels and every other change of
+`kustomization.yaml` are only there. Checking the files alone would miss a broken `kustomization.yaml` and would not
+check what really reaches the cluster.
+
+</details>
+
+**17.2** Why not `kubectl apply --dry-run=server`, which also knows the CRDs and the pod security rules?
+
+<details><summary>Answer</summary>
+
+It needs the cluster's API, which GitHub's runners cannot reach (the API accepts only my IP, phase C5a), and the
+cluster exists only during a lab session. kubeconform needs only the schemas: it runs on every pull request, with or
+without a cluster.
+
+</details>
+
+**17.3** The CRD schemas come from a catalog at a pinned commit. What would `main` instead of the commit risk?
+
+<details><summary>Answer</summary>
+
+A change upstream (a new or broken schema) would change the check's result without any change in this repository:
+a pull request could turn red, or green, for a reason nobody here can see. Pinned, the result changes only when the
+pin changes, in a reviewed commit.
+
+</details>
+
+**17.4** What does this check not catch, and where is that found instead?
+
+<details><summary>Answer</summary>
+
+The pod security rules (the namespace's `restricted` admission refuses the pod in the cluster) and missing objects
+the manifests refer to (`from-terraform`, `db-credentials`). Both need a running cluster: they show in the deploy's
+log, in the live phase.
 
 </details>

@@ -166,15 +166,15 @@ gateway, observability on, GitOps off, one ECR repository (`backend`), the Gatew
 
 ## CI/CD
 
-| Workflow              | When                                         | What                                                                                                             |
-| --------------------- | -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `app-ci.yml`          | every pull request                           | `app-backend`: ruff, pytest on PostgreSQL 18, the image build; `app-frontend`: type check, ESLint, Vitest, build |
-| `terraform-pr.yml`    | every pull request                           | the template's: Terraform format and validation, the Helm charts, workflow lint, the plan                        |
-| `terraform-apply.yml` | by hand, with approval                       | the template's: applies the infra root                                                                           |
-| `app-backend.yml`     | merge to `main` that changes `apps/backend/` | calls `ecr-push.yml`: the backend image to ECR as `helpdesk/backend:<git sha>` (skipped until the live phase)    |
-| `ecr-push.yml`        | called, or by hand                           | the template's: builds and pushes an image with OIDC                                                             |
+| Workflow              | When                                         | What                                                                                                                                                                                                  |
+| --------------------- | -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `app-ci.yml`          | every pull request                           | `app-backend`: ruff, pytest on PostgreSQL 18, the image build; `app-frontend`: type check, ESLint, Vitest, build; `k8s-manifests`: the Kustomize folders against the Kubernetes schemas (kubeconform) |
+| `terraform-pr.yml`    | every pull request                           | the template's: Terraform format and validation, the Helm charts, workflow lint, the plan                                                                                                             |
+| `terraform-apply.yml` | by hand, with approval                       | the template's: applies the infra root                                                                                                                                                                |
+| `app-backend.yml`     | merge to `main` that changes `apps/backend/` | calls `ecr-push.yml`: the backend image to ECR as `helpdesk/backend:<git sha>` (skipped until the live phase)                                                                                         |
+| `ecr-push.yml`        | called, or by hand                           | the template's: builds and pushes an image with OIDC                                                                                                                                                  |
 
-All six checks are required by the ruleset `protect-main` (`scripts/github-setup.sh`). Dependabot watches the
+All seven checks are required by the ruleset `protect-main` (`scripts/github-setup.sh`). Dependabot watches the
 actions, the Terraform providers, the backend (`uv`), the frontend (`npm`) and the images, and opens pull
 requests every week. Patch releases (bug and security fixes) come automatically; some upgrades are planned by hand
 instead, so `dependabot.yml` ignores them: Django majors (5.2 is the LTS line), TypeScript majors (`typescript-eslint`
@@ -214,7 +214,7 @@ Bodies, answers, status codes and error messages: [apps/backend/README.md](apps/
 
 | Part     | Tools                                                 | Tests | Command                                                                                       |
 | -------- | ----------------------------------------------------- | ----- | --------------------------------------------------------------------------------------------- |
-| backend  | pytest, pytest-django, DRF APIClient, real PostgreSQL | 127   | `TEST_DATABASE_URL=postgresql://helpdesk:helpdesk@localhost:5433/helpdesk_test uv run pytest` |
+| backend  | pytest, pytest-django, DRF APIClient, real PostgreSQL | 132   | `TEST_DATABASE_URL=postgresql://helpdesk:helpdesk@localhost:5433/helpdesk_test uv run pytest` |
 | frontend | Vitest, jsdom, React Testing Library                  | 32    | `npm test`                                                                                    |
 
 Both run once and return a non-zero exit code on failure, so CI can use them as they are. Both are

@@ -19,7 +19,7 @@ RULESET_NAME="protect-main"
 ENVIRONMENT="production"   # the gha-apply role trusts sub = repo:<owner>/<repo>:environment:production
 ACTIONS_APP_ID=15368       # the GitHub Actions app: required checks must come from it (not from any status API call)
 # Job names: terraform-pr.yml (the platform) and app-ci.yml (the application)
-REQUIRED_CHECKS=(terraform-checks helm-charts workflow-lint terraform-plan app-backend app-frontend)
+REQUIRED_CHECKS=(terraform-checks helm-charts workflow-lint terraform-plan app-backend app-frontend k8s-manifests)
 
 # ---------- Preconditions ----------
 require_tools gh jq git
