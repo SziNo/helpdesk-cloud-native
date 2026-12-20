@@ -1,0 +1,21 @@
+# /api on the platform's Gateway -> the backend. CloudFront sends /api/* here (C3b); everything else goes to S3.
+# The Gateway accepts this route only because the namespace has gateway-access=true (D1).
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: backend
+spec:
+  parentRefs:
+    - name: public # the Gateway (platform tfvars: gateway.name)
+      namespace: gateway
+      sectionName: http # its listener (port 80)
+  # No hostnames: the Host is CloudFront's domain, which changes with every build. The Gateway is internal
+  # (C3b): only CloudFront's VPC origin reaches it.
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /api # /api, /api/... (the API, the admin, the admin's static files); not /apifoo
+      backendRefs:
+        - name: backend
+          port: 80

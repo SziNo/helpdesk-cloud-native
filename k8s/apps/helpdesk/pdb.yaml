@@ -1,0 +1,11 @@
+# A voluntary disruption (Karpenter replacing a node, a node drain) may take only one pod at a time: at least one
+# backend pod stays. A spot interruption is not voluntary: the two pods in two zones (deployment.yaml) cover that.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: backend
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: backend

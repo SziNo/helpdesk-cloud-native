@@ -1,0 +1,14 @@
+# A stable name and port for the backend pods: the HTTPRoute sends to it. ClusterIP: reachable only inside the
+# cluster; the way in from outside is CloudFront -> the NLB -> Envoy -> this Service.
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: backend
+  ports:
+    - name: http
+      port: 80
+      targetPort: http # the container port's name (8080): the number can change in one place

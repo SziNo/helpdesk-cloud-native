@@ -1,0 +1,113 @@
+# The Django backend (gunicorn on :8080). Every field that the namespace's "restricted" pod security asks for is
+# marked (restricted): without it the pod is refused at creation (D1).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend
+  labels:
+    app.kubernetes.io/name: backend
+spec:
+  # Two pods: one can be replaced (a rollout, a node going away) while the other answers.
+  replicas: 2
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: backend
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # A new pod first, then an old one goes: never fewer than two ready pods during a rollout.
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: backend
+    spec:
+      serviceAccountName: backend
+      automountServiceAccountToken: false
+      # The Karpenter nodes: the two system nodes are full (the platform's rule, live test 2).
+      nodeSelector:
+        node-role: apps
+      # Spread the two pods over the zones when possible (a zone failure keeps one), but still schedule them if
+      # only one zone has room.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: backend
+      # gunicorn's graceful_timeout is 20 s (gunicorn.conf.py): it must finish before the SIGKILL at 30 s.
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true # (restricted) the image's user is 10001; a root image would be refused
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault # (restricted) the container runtime's default system call filter
+      containers:
+        - name: backend
+          # A name only: the deploy sets the real image (kustomize edit set image, see kustomization.yaml).
+          image: backend
+          ports:
+            - name: http
+              containerPort: 8080
+          # Every key of these three objects becomes an environment variable (the names settings.py reads).
+          envFrom:
+            - configMapRef:
+                name: from-terraform # DB_HOST, DB_PORT, DB_NAME, PGSSLMODE, DJANGO_ALLOWED_HOSTS, ... (D1)
+            - secretRef:
+                name: db-credentials # DB_USER, DB_PASSWORD (D2, from the secret RDS keeps)
+          env:
+            # One key of app-secrets only: DJANGO_SUPERUSER_PASSWORD is for the migration Job, not for the server.
+            - name: DJANGO_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: app-secrets
+                  key: DJANGO_SECRET_KEY
+            # gunicorn's worker count (gunicorn.conf.py): matches the CPU request below.
+            - name: WEB_CONCURRENCY
+              value: "2"
+          resources:
+            # What the scheduler reserves on a node.
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            # A memory limit (a leak ends in a restart, not a full node), no CPU limit (it would only throttle a
+            # pod that the node could serve; the request already guarantees its share).
+            limits:
+              memory: 512Mi
+          # Ready = can serve: /readyz checks the database. Not ready -> no traffic from Envoy, no restart.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+          # Alive = the process answers: /healthz does not touch the database, so a database outage does not
+          # restart every pod at once.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 20
+            failureThreshold: 3
+          lifecycle:
+            # A few seconds for Envoy to remove the pod from its endpoints before gunicorn stops accepting.
+            # The native sleep action: no shell or sleep binary needed in the image.
+            preStop:
+              sleep:
+                seconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false # (restricted)
+            capabilities:
+              drop: ["ALL"] # (restricted) no Linux capabilities at all
+            readOnlyRootFilesystem: true # the code cannot be changed at runtime; writable: /tmp and /dev/shm only
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp # Django's temporary files (large uploads); gunicorn uses /dev/shm
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi

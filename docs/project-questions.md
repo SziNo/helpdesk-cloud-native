@@ -23,6 +23,8 @@ The platform's questions (the cluster, Karpenter, the Gateway, Argo CD...) are i
 11. [Phase C6: the lifecycle scripts learn the app root](#11-phase-c6-the-lifecycle-scripts-learn-the-app-root)
 12. [Phase D1: the app's place in the cluster](#12-phase-d1-the-apps-place-in-the-cluster)
 13. [Phase D2: External Secrets](#13-phase-d2-external-secrets)
+14. [Phase E1: the backend's manifests](#14-phase-e1-the-backends-manifests)
+15. [Questions asked while building](#15-questions-asked-while-building-not-check-questions)
 
 ---
 
@@ -541,5 +543,94 @@ session is far shorter than the 7-day rotation, so it does not hit us yet.
 
 The operator has a validating webhook: every SecretStore and ExternalSecret is sent to it at creation. If our chart
 came while the webhook's pod was still starting, the API server could not reach it and would refuse the objects.
+
+</details>
+
+## 14. Phase E1: the backend's manifests
+
+Notes: "Phase E1: the backend's manifests (Kustomize)"
+
+**14.1** Why is the image in the Deployment only `backend`, without the ECR address and a tag?
+
+<details><summary>Answer</summary>
+
+The ECR registry's address contains the AWS account ID, and the repository is public. The deploy build sets the real
+image at deploy time (`kustomize edit set image backend=<registry>/helpdesk/backend:<commit SHA>`), from values it
+gets in AWS: nothing account-specific is in git.
+
+</details>
+
+**14.2** Why does the readiness probe check the database, but the liveness probe does not?
+
+<details><summary>Answer</summary>
+
+A failed readiness probe only takes the pod out of the traffic; a failed liveness probe restarts it. If the liveness
+probe checked the database, a short database outage would restart every backend pod at the same time: the outage
+would get longer, not shorter. The database belongs to "can it serve?", not to "is the process alive?".
+
+</details>
+
+**14.3** Why a memory limit, but no CPU limit?
+
+<details><summary>Answer</summary>
+
+Memory cannot be taken back: a leaking pod without a limit can fill the node and get other pods killed; with a limit
+only it restarts. CPU can be shared: the request already guarantees the pod's share, and a limit would throttle it
+even when the node has idle CPU, making responses slower for nothing.
+
+</details>
+
+**14.4** Why does the backend get only `DJANGO_SECRET_KEY` from `app-secrets`, not the whole Secret?
+
+<details><summary>Answer</summary>
+
+The Secret also holds the admin's password, which only the migration Job needs (to create the admin user). In the
+server's environment it would be one more place it could leak from (an error page, a debug dump, a broken pod), for no
+use at all.
+
+</details>
+
+**14.5** What does `preStop: sleep 5` prevent?
+
+<details><summary>Answer</summary>
+
+When a pod is deleted, removing it from the endpoints and stopping it happen at the same time. Without the pause
+gunicorn could stop accepting while Envoy still sends it requests: a few 502 errors in every rollout. The 5 seconds
+let Envoy learn first; then SIGTERM, and gunicorn finishes what is running.
+
+</details>
+
+## 15. Questions asked while building (not check questions)
+
+Questions that came up during the work, with the answers that clarified them.
+
+**15.1** `terraform/app` has `frontend.tf` and `database.tf`. Where is the backend?
+
+<details><summary>Answer</summary>
+
+The frontend and the database are AWS resources (S3, CloudFront, RDS), so Terraform makes them. The running backend is
+Kubernetes objects (a Deployment, its pods), so the deploy makes them (`k8s/apps/helpdesk/`, phases E and F).
+Everything around it is Terraform: the ECR repository, the nodes, the route, the database, the secrets, the settings,
+the namespace and the deploy's rights. The split follows the speed of change: infrastructure a few times a month, the
+backend with every merge. Notes: "Where is the backend?".
+
+</details>
+
+**15.2** Is CodeBuild something like Terraform, only AWS-native?
+
+<details><summary>Answer</summary>
+
+No: CodeBuild runs commands in a fresh container on demand, like a GitHub Actions runner, only on AWS's machines
+(and here inside our VPC). AWS's counterpart of Terraform is CloudFormation (or the CDK). Notes: "What CodeBuild is".
+
+</details>
+
+**15.3** Does CodeBuild run inside the VPC because of the backend?
+
+<details><summary>Answer</summary>
+
+Because of the cluster's API, not the backend. The EKS API accepts only my IP from the internet; its private
+endpoint is reachable only inside the VPC. The deploy must talk to the API (`kubectl apply`), so it runs there. Every
+step that does not talk to the cluster (tests, image build and push, the frontend upload) stays on GitHub Actions.
 
 </details>
