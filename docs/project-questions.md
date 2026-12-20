@@ -28,6 +28,7 @@ The platform's questions (the cluster, Karpenter, the Gateway, Argo CD...) are i
 16. [Phase E2: the migration Job](#16-phase-e2-the-migration-job)
 17. [Phase E3: a CI check for the manifests](#17-phase-e3-a-ci-check-for-the-manifests)
 18. [Phase F: the deployment](#18-phase-f-the-deployment)
+19. [Phase G: the Grafana dashboard](#19-phase-g-the-grafana-dashboard)
 
 ---
 
@@ -788,5 +789,49 @@ deploy do?
 Nothing changes for the user: with `maxUnavailable: 0` the old pods are removed only after new ones are ready, so
 they keep serving. The build prints the pods and the last events and fails; the GitHub job shows the log and fails;
 the frontend is not uploaded. A human reads the log and decides (fix forward, or `kubectl rollout undo`).
+
+</details>
+
+## 19. Phase G: the Grafana dashboard
+
+Notes: "Phase G: the Grafana dashboard (from the backend's logs)"
+
+**19.1** Where do the dashboard's numbers (requests per second, 5xx share, latency) come from, without a metrics
+endpoint in the app?
+
+<details><summary>Answer</summary>
+
+From the backend's request log: one JSON line per answer, with `status` and `durationMs`. Alloy sends the lines to
+Loki, and LogQL computes from them: `rate()` for requests per second, a `status >= 500` filter for the errors,
+`quantile_over_time(... unwrap durationMs)` for the latency.
+
+</details>
+
+**19.2** Why are `status` and `path` not Loki labels, when the queries filter on them?
+
+<details><summary>Answer</summary>
+
+Loki indexes only the labels, and every new label value makes a new stream. `path` has a ticket ID in it: the index
+would grow with every ticket. So the labels stay few (`namespace`, `pod`, `container`, `app`), and `| json` parses the
+fields from the lines at query time.
+
+</details>
+
+**19.3** How does the dashboard get into Grafana, and why not by building it in the UI?
+
+<details><summary>Answer</summary>
+
+Terraform makes a ConfigMap in `monitoring` with the label `grafana_dashboard: "1"`; Grafana's sidecar loads every
+such ConfigMap as a dashboard. A dashboard built in the UI would be lost at every rebuild: Grafana's persistence is
+off, everything in it comes from code.
+
+</details>
+
+**19.4** A backend pod crashes in the middle of a request. Does the dashboard show that request as an error?
+
+<details><summary>Answer</summary>
+
+No: the request log line is written after the answer, so a request that was never answered has no line at all. Only
+Envoy's own metrics (or its access log) would show it: the limit of log-based numbers.
 
 </details>

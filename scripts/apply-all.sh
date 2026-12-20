@@ -93,6 +93,11 @@ if [ "$with_app" = true ]; then
   kubectl_version=$(tfvar "$APP/terraform.tfvars" kubectl_version)
   [[ "$kubectl_version" == "v$k8s_minor."* ]] \
     || warn "kubectl_version $kubectl_version (terraform/app) is not a $k8s_minor patch: the deploy build may not fit the cluster"
+  # The dashboard goes into Grafana's namespace: it exists only with the platform's observability (phase G)
+  if [ "$(tfvar_raw "$APP/terraform.tfvars" enable_grafana_dashboard)" = "true" ]; then
+    [ "$(tfvar_raw "$PLATFORM/terraform.tfvars" enable_observability)" = "true" ] \
+      || fail "enable_grafana_dashboard = true (terraform/app) needs enable_observability = true (terraform/platform)"
+  fi
 fi
 
 # Elastic IPs: one per NAT gateway, and the quota (5 per region by default) is shared by the whole AWS account.

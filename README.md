@@ -74,7 +74,7 @@ Built **offline first** (phases B-G: code, checked by CI and local tools, no AWS
 - [x] **E. Manifests** (Kustomize): namespace, ConfigMap, ExternalSecret, migration Job, Deployment, Service,
       HTTPRoute, PodDisruptionBudget, HPA; checked in CI without a cluster
 - [x] **F. Deployment** from GitHub Actions: migrate, roll out, upload the frontend, invalidate the cache
-- [ ] **G. Observability for the app:** a Grafana dashboard from its logs (requests, errors, latency)
+- [x] **G. Observability for the app:** a Grafana dashboard from its logs (requests, errors, latency)
 - [ ] **H. Live test:** build, push, deploy, use it in the browser, try to bypass CloudFront, read the logs, tear
       down, read the bill
 - [ ] **I. Wrap-up:** the findings into the notes, this README final, the project listed in the template

@@ -4753,3 +4753,207 @@ phases:
 
  # ---------- 6. Summary ----------
 ```
+
+## Phase G: the Grafana dashboard (from the backend's logs)
+
+The platform's observability already collects every pod's logs (Alloy → Loki, the template's phase 8), and the
+backend writes one JSON object per line, with a request log line for every answer (`core/middleware.py`):
+
+```json
+{"time": "...", "level": "info", "logger": "helpdesk.request", "message": "request",
+ "method": "GET", "path": "/api/tickets", "status": 200, "durationMs": 12.4, "ip": "203.0.113.10"}
+```
+
+So traffic, errors and latency can be computed **from the logs**, with LogQL, without adding a metrics endpoint to
+the app. Phase G adds only the view: one dashboard, loaded by Grafana from a ConfigMap.
+
+### What was added
+
+| File                                             | What                                                                              |
+| ------------------------------------------------ | --------------------------------------------------------------------------------- |
+| `terraform/app/dashboards/helpdesk-backend.json` | the dashboard: 4 numbers, 2 graphs, a table, 3 log panels                         |
+| `terraform/app/dashboard.tf`                     | a ConfigMap in `monitoring` with the label `grafana_dashboard: "1"`               |
+| `variables.tf`, `terraform.tfvars.example`       | `enable_grafana_dashboard` (true only with the platform's observability)          |
+| `scripts/apply-all.sh`                           | an early check: the dashboard needs `enable_observability = true` in the platform |
+
+### The panels
+
+Each panel is one LogQL query (the graphs have one query per line):
+
+**Requests / s** (stat): Every request the backend answered (the request log of core/middleware.py), per second.
+
+```text
+sum(rate({namespace="helpdesk", app="backend"} | json | logger="helpdesk.request" [1m]))
+```
+
+**5xx errors** (stat): The share of answers with a 5xx status in the last 5 minutes: the server's own failures.
+
+```text
+(sum(rate({namespace="helpdesk", app="backend"} | json | logger="helpdesk.request" | status >= 500 [5m])) or vector(0)) / sum(rate({namespace="helpdesk", app="backend"} | json | logger="helpdesk.request" [5m])) * 100
+```
+
+**Latency p95** (stat): 95% of the requests were answered faster than this (durationMs of the request log), last 5 minutes.
+
+```text
+quantile_over_time(0.95, {namespace="helpdesk", app="backend"} | json | logger="helpdesk.request" | unwrap durationMs [5m]) by (app)
+```
+
+**Error log lines** (stat): Lines logged at level error in the last 5 minutes (unhandled errors, with a stack trace).
+
+```text
+sum(count_over_time({namespace="helpdesk", app="backend"} | json | level="error" [5m])) or vector(0)
+```
+
+**Requests by status class** (timeseries): 4xx: the client's mistake (a wrong password, a missing ticket). 5xx: ours.
+
+```text
+sum(rate({namespace="helpdesk", app="backend"} | json | logger="helpdesk.request" | status < 400 [1m]))
+sum(rate({namespace="helpdesk", app="backend"} | json | logger="helpdesk.request" | status >= 400 | status < 500 [1m]))
+sum(rate({namespace="helpdesk", app="backend"} | json | logger="helpdesk.request" | status >= 500 [1m]))
+```
+
+**Latency (p50, p95, p99)** (timeseries): From the durationMs field of every request log line.
+
+```text
+quantile_over_time(0.50, {namespace="helpdesk", app="backend"} | json | logger="helpdesk.request" | unwrap durationMs [5m]) by (app)
+quantile_over_time(0.95, {namespace="helpdesk", app="backend"} | json | logger="helpdesk.request" | unwrap durationMs [5m]) by (app)
+quantile_over_time(0.99, {namespace="helpdesk", app="backend"} | json | logger="helpdesk.request" | unwrap durationMs [5m]) by (app)
+```
+
+**Busiest paths (selected time range)** (table): Request count per method and path. Paths with an ID count separately: a log query, not a metric, so that is fine here.
+
+```text
+topk(15, sum by (method, path) (count_over_time({namespace="helpdesk", app="backend"} | json | logger="helpdesk.request" [$__range])))
+```
+
+**Errors and warnings** (logs): The backend's error and warning lines, newest first. Open a line for its fields (path, stack).
+
+```text
+{namespace="helpdesk", app="backend"} | json | level=~"error|warning"
+```
+
+**Migration Job** (logs): The output of the migration Job of the last deploys (migrate, ensure_superuser).
+
+```text
+{namespace="helpdesk", app="migrate"}
+```
+
+**All backend logs** (logs): Every line of the backend pods.
+
+```text
+{namespace="helpdesk", app="backend"}
+```
+
+### The decisions
+
+| Decision                            | Chosen                                                                                                       | Rejected, and why                                                                                                                                   |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Where the numbers come from         | the request log lines in Loki (LogQL: `rate`, `quantile_over_time ... unwrap durationMs`)                    | a Prometheus metrics endpoint in Django (`django-prometheus`): a new dependency, a ServiceMonitor, an app change; the logs already have every field |
+| How the dashboard gets into Grafana | a ConfigMap with `grafana_dashboard: "1"`, loaded by Grafana's sidecar                                       | clicking it together in the UI: lost at every rebuild (persistence is off, the template's decision); the Grafana API: one more login and provider   |
+| Where the ConfigMap lives           | `monitoring`, Grafana's namespace                                                                            | `helpdesk`: whether the sidecar searches every namespace depends on the chart's settings; its own namespace always works                            |
+| Who makes it                        | Terraform (`dashboard.tf`), the JSON from a file in the repository                                           | the deploy: the dashboard is not part of the app's release, and the deploy's Role has no rights in `monitoring` (D1)                                |
+| The data source in the JSON         | a dashboard variable `datasource` of type Loki, the panels use `${datasource}`                               | the data source's uid: the platform's Loki data source has no fixed uid, Grafana generates one at every build                                       |
+| The labels in the queries           | `namespace`, `app` (the Alloy pipeline's labels); the JSON fields (`status`, `path`) parsed at query time (` | json`)                                                                                                                                              | Loki labels for `status` or `path`: every value a new stream, the index grows with every ticket ID |
+| The switch                          | `enable_grafana_dashboard`, checked by `apply-all.sh` against the platform's `enable_observability`          | none: with observability off the apply would fail on a missing `monitoring` namespace, after 20 minutes                                             |
+
+**What a log-based number is not:** a request the backend never answered (a pod that crashed mid-request, a timeout
+at Envoy) has no log line, so it is missing from these panels. Envoy's own metrics would show those; a step for later.
+
+### How it works
+
+```text
+backend pod ── stdout (JSON lines) ──► Alloy (every node) ──► Loki (labels: namespace, pod, container, app)
+                                                                 ▲
+Grafana ── sidecar loads the ConfigMap (grafana_dashboard=1) ────┘ every panel: a LogQL query over the time range
+```
+
+**A query, piece by piece** (the 5xx share):
+
+```text
+{namespace="helpdesk", app="backend"}   pick the streams by their labels (the only indexed part)
+| json                                   parse each line's JSON: status, path, durationMs become fields
+| logger="helpdesk.request"              only the request log lines
+| status >= 500                          a number comparison on a parsed field
+rate(... [5m])                           lines per second, over 5 minutes
+sum(5xx) / sum(all) * 100                the share in percent
+```
+
+**Changing the dashboard:** edit it in Grafana, "Export → Export as JSON", save it over
+`terraform/app/dashboards/helpdesk-backend.json`, apply. The ConfigMap changes, the sidecar reloads it within a
+minute.
+
+**Checked before the commit:** the JSON parses (10 panels) and passes Prettier; `terraform validate`. The queries run
+for the first time in the live phase (H), against real logs.
+
+### The code, with its comments
+
+`terraform/app/dashboard.tf`
+
+```hcl
+# ==========================================================================================
+# The app's Grafana dashboard (phase G): traffic, errors, latency and the migration Job, from the backend's JSON
+# logs in Loki. The platform's observability collects them already (Alloy → Loki); this adds only the view.
+#
+# Grafana (kube-prometheus-stack) has a sidecar that watches ConfigMaps labelled grafana_dashboard=1 in its own
+# namespace and loads them as dashboards: no click in the UI, nothing kept in Grafana (persistence is off).
+# ==========================================================================================
+
+resource "kubernetes_config_map_v1" "grafana_dashboard" {
+  # Only with the platform's observability on (enable_observability in terraform/platform): without it there is
+  # no monitoring namespace and no Grafana to show it.
+  count = var.enable_grafana_dashboard ? 1 : 0
+
+  metadata {
+    name      = "${var.project_name}-backend-dashboard"
+    namespace = "monitoring" # Grafana's namespace: where its sidecar looks
+    labels = {
+      grafana_dashboard = "1" # the sidecar's label: it loads every ConfigMap that has it
+    }
+  }
+
+  data = {
+    # The dashboard's JSON as it is in the repository: edited in Grafana, exported, saved here, applied again.
+    "helpdesk-backend.json" = file("${path.module}/dashboards/helpdesk-backend.json")
+  }
+}
+```
+
+`terraform/app/variables.tf` (G part)
+
+```hcl
+# ---------- The Grafana dashboard (phase G) ----------
+variable "enable_grafana_dashboard" {
+  description = "Load the backend's dashboard into Grafana: only with the platform's observability on."
+  type        = bool
+}
+```
+
+`terraform/app/terraform.tfvars.example` (G part)
+
+```hcl
+# ---------- The Grafana dashboard (phase G) ----------
+# The same as enable_observability in terraform/platform/terraform.tfvars: no Grafana, no dashboard
+enable_grafana_dashboard = true
+```
+
+`scripts/apply-all.sh` (the change)
+
+```diff
+--- before
++++ after
+@@ -93,6 +93,11 @@
+   kubectl_version=$(tfvar "$APP/terraform.tfvars" kubectl_version)
+   [[ "$kubectl_version" == "v$k8s_minor."* ]] \
+     || warn "kubectl_version $kubectl_version (terraform/app) is not a $k8s_minor patch: the deploy build may not fit the cluster"
++  # The dashboard goes into Grafana's namespace: it exists only with the platform's observability (phase G)
++  if [ "$(tfvar_raw "$APP/terraform.tfvars" enable_grafana_dashboard)" = "true" ]; then
++    [ "$(tfvar_raw "$PLATFORM/terraform.tfvars" enable_observability)" = "true" ] \
++      || fail "enable_grafana_dashboard = true (terraform/app) needs enable_observability = true (terraform/platform)"
++  fi
+ fi
+
+ # Elastic IPs: one per NAT gateway, and the quota (5 per region by default) is shared by the whole AWS account.
+```
+
+The dashboard's JSON is not repeated here (over 400 lines of panel settings): it is in
+`terraform/app/dashboards/helpdesk-backend.json`, and its queries are in the panels table above.

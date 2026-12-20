@@ -30,3 +30,7 @@ kubectl_version = "v1.37.0"
 # The newest version (it must serve the external-secrets.io/v1 API: chart 0.17 or newer; 3.0.0 serves only v1):
 #   helm repo add external-secrets https://charts.external-secrets.io && helm search repo external-secrets/external-secrets
 external_secrets_chart_version = "3.0.0"
+
+# ---------- The Grafana dashboard (phase G) ----------
+# The same as enable_observability in terraform/platform/terraform.tfvars: no Grafana, no dashboard
+enable_grafana_dashboard = true
