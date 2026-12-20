@@ -1,14 +1,15 @@
 # Checks of the application on every pull request to main. No AWS access, no secrets.
 #   app-backend:  ruff (lint + format), the pytest suite on a real PostgreSQL 18, the production image builds
 #   app-frontend: type check, ESLint, the Vitest suite, the production build
-# Both are REQUIRED checks of the ruleset (scripts/github-setup.sh, REQUIRED_CHECKS).
+#   k8s-manifests: the Kustomize folders rendered and checked against the Kubernetes API schemas (kubeconform)
+# All three are REQUIRED checks of the ruleset (scripts/github-setup.sh, REQUIRED_CHECKS).
 name: app-ci
 
 on:
   pull_request:
     branches: [main]
     # No `paths:` filter on purpose: a required check that never starts (e.g. on a docs-only PR) would block the
-    # PR forever. Both jobs take one to two minutes.
+    # PR forever. Each job takes one to two minutes.
 
 # No token rights by default; every job asks only for what it needs
 permissions: {}
@@ -111,3 +112,48 @@ jobs:
       # The files that will go to S3
       - name: Production build
         run: npm run build
+
+  # ---------- The Kubernetes manifests: what the deploy will apply (phase F) ----------
+  # Rendered like the deploy renders them (kubectl kustomize), then every object checked against the schema of its
+  # kind: a misspelled field, a wrong type, a missing required field fail here, not in the deploy.
+  k8s-manifests:
+    name: k8s-manifests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      # kubeconform: a single binary, downloaded at a pinned version and checked against its SHA-256 (not tracked
+      # by Dependabot: updated by hand, both values together).
+      KUBECONFORM_VERSION: v0.7.0
+      KUBECONFORM_SHA256: c31518ddd122663b3f3aa874cfe8178cb0988de944f29c74a0b9260920d115d3
+      # The schemas of the cluster's Kubernetes version (infra tfvars: kubernetes_version)
+      KUBERNETES_VERSION: 1.37.0
+      # The schemas of the CRDs (HTTPRoute) from the datreeio CRDs catalog, at a pinned commit: a schema that
+      # changes upstream cannot change this check's result unseen.
+      CRDS_CATALOG_REF: 3b743852b824013b4c6f16fbe7668882adb3e9af
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: install kubeconform (pinned, checksum checked)
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/kubeconform.tgz" \
+            "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz"
+          echo "${KUBECONFORM_SHA256}  $RUNNER_TEMP/kubeconform.tgz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/kubeconform.tgz" -C "$RUNNER_TEMP" kubeconform
+          "$RUNNER_TEMP/kubeconform" -v
+
+      # kubectl is on GitHub's ubuntu image; `kubectl kustomize` renders without a cluster.
+      - name: render and validate
+        run: |
+          kubectl version --client
+          for dir in k8s/apps/helpdesk k8s/jobs/migrate; do
+            echo "::group::$dir"
+            kubectl kustomize "$dir" | "$RUNNER_TEMP/kubeconform" -strict -summary -output pretty \
+              -kubernetes-version "$KUBERNETES_VERSION" \
+              -schema-location default \
+              -schema-location "https://raw.githubusercontent.com/datreeio/CRDs-catalog/${CRDS_CATALOG_REF}/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json"
+            echo "::endgroup::"
+          done

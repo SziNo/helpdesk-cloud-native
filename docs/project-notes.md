@@ -4150,3 +4150,117 @@ def test_missing_variable_fails(monkeypatch, missing):
         run()
     assert not User.objects.exists()
 ```
+
+## Phase E3: a CI check for the manifests (kubeconform)
+
+The manifests of E1 and E2 are applied only by the deploy (phase F), inside the VPC: a typo in them would be found
+there, after the image is built and the migration has run. E3 moves that check to every pull request: a new job,
+`k8s-manifests`, renders both Kustomize folders the way the deploy will, and checks every object against the schema
+of its kind.
+
+### What was added
+
+| File                           | What                                                                                              |
+| ------------------------------ | ------------------------------------------------------------------------------------------------- |
+| `.github/workflows/app-ci.yml` | the job `k8s-manifests`: kubeconform (pinned, SHA-256 checked), `kubectl kustomize`, both folders |
+| `scripts/github-setup.sh`      | `k8s-manifests` in `REQUIRED_CHECKS` (7 checks); the script is run again **after** the merge      |
+| `README.md`                    | the CI table, "All seven checks"                                                                  |
+
+### The decisions
+
+| Decision               | Chosen                                                                           | Rejected, and why                                                                                                                                       |
+| ---------------------- | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The tool               | kubeconform `-strict`: the official API schemas, an unknown field is an error    | `kubectl apply --dry-run=client`: needs a cluster connection for the schemas; `--dry-run=server`: needs the cluster itself, which CI cannot reach (C5a) |
+| What is checked        | the **rendered** output of `kubectl kustomize`, the same command the deploy uses | the files one by one: the namespace and the labels come from `kustomization.yaml`; a broken `kustomization.yaml` would not be caught                    |
+| The Kubernetes version | `1.37.0`, the cluster's (infra tfvars)                                           | the tool's default (an older version): a field the cluster has, or removed, would be judged by the wrong rules                                          |
+| CRDs (`HTTPRoute`)     | the datreeio CRDs catalog, **at a pinned commit**                                | `-ignore-missing-schemas`: the HTTPRoute would not be checked at all; the catalog's `main`: an upstream change could change the result unseen           |
+| Installing kubeconform | a pinned release, its SHA-256 checked before it runs                             | `go install ...@latest` or an unpinned action: whatever the newest version does, it runs in our CI                                                      |
+| kubectl                | the one on GitHub's `ubuntu-24.04` image (only `kustomize`, no cluster)          | a pinned kubectl download: one more version to keep up for a renderer; the version is printed in the log                                                |
+| A required check       | yes: the ruleset requires it (7 checks)                                          | optional: a red check that can be merged anyway is a check nobody looks at                                                                              |
+| `paths:` filter        | none (like the other `app-ci` jobs)                                              | only on `k8s/**`: a required check that never starts blocks the pull request (question 3.1)                                                             |
+
+**What it does not check:** the pod security rules (`restricted`). Those are enforced by the cluster's admission when
+the deploy creates the pods; a missing field shows in the deploy's log in phase H. And whether the referenced objects
+exist (`from-terraform`, `db-credentials`): only a running cluster knows that.
+
+**The order of the merge, again** (question 1.2): the workflow on `main` first, then `./scripts/github-setup.sh`,
+which makes `k8s-manifests` required. In the other order every open pull request would wait for a check that no
+workflow on its branch produces.
+
+### How it works
+
+```text
+k8s/apps/helpdesk ─┐                              ┌─ Kubernetes 1.37 schemas (Deployment, Service, PDB, Job, ...)
+                   ├─► kubectl kustomize ─► kubeconform -strict
+k8s/jobs/migrate ──┘                              └─ CRDs catalog at a pinned commit (HTTPRoute)
+```
+
+**Pinned twice:** the kubeconform binary by version **and** checksum (a release file that was replaced would fail
+`sha256sum --check`), the CRD schemas by commit SHA.
+
+### The code, with its comments
+
+`.github/workflows/app-ci.yml` (the new job)
+
+```yaml
+  # ---------- The Kubernetes manifests: what the deploy will apply (phase F) ----------
+  # Rendered like the deploy renders them (kubectl kustomize), then every object checked against the schema of its
+  # kind: a misspelled field, a wrong type, a missing required field fail here, not in the deploy.
+  k8s-manifests:
+    name: k8s-manifests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      # kubeconform: a single binary, downloaded at a pinned version and checked against its SHA-256 (not tracked
+      # by Dependabot: updated by hand, both values together).
+      KUBECONFORM_VERSION: v0.7.0
+      KUBECONFORM_SHA256: c31518ddd122663b3f3aa874cfe8178cb0988de944f29c74a0b9260920d115d3
+      # The schemas of the cluster's Kubernetes version (infra tfvars: kubernetes_version)
+      KUBERNETES_VERSION: 1.37.0
+      # The schemas of the CRDs (HTTPRoute) from the datreeio CRDs catalog, at a pinned commit: a schema that
+      # changes upstream cannot change this check's result unseen.
+      CRDS_CATALOG_REF: CRDS_CATALOG_COMMIT_SHA
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: install kubeconform (pinned, checksum checked)
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/kubeconform.tgz" \
+            "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz"
+          echo "${KUBECONFORM_SHA256}  $RUNNER_TEMP/kubeconform.tgz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/kubeconform.tgz" -C "$RUNNER_TEMP" kubeconform
+          "$RUNNER_TEMP/kubeconform" -v
+
+      # kubectl is on GitHub's ubuntu image; `kubectl kustomize` renders without a cluster.
+      - name: render and validate
+        run: |
+          kubectl version --client
+          for dir in k8s/apps/helpdesk k8s/jobs/migrate; do
+            echo "::group::$dir"
+            kubectl kustomize "$dir" | "$RUNNER_TEMP/kubeconform" -strict -summary -output pretty \
+              -kubernetes-version "$KUBERNETES_VERSION" \
+              -schema-location default \
+              -schema-location "https://raw.githubusercontent.com/datreeio/CRDs-catalog/${CRDS_CATALOG_REF}/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json"
+            echo "::endgroup::"
+          done
+```
+
+`scripts/github-setup.sh` (the change)
+
+```diff
+--- before
++++ after
+@@ -19,7 +19,7 @@
+ ENVIRONMENT="production"   # the gha-apply role trusts sub = repo:<owner>/<repo>:environment:production
+ ACTIONS_APP_ID=15368       # the GitHub Actions app: required checks must come from it (not from any status API call)
+ # Job names: terraform-pr.yml (the platform) and app-ci.yml (the application)
+-REQUIRED_CHECKS=(terraform-checks helm-charts workflow-lint terraform-plan app-backend app-frontend)
++REQUIRED_CHECKS=(terraform-checks helm-charts workflow-lint terraform-plan app-backend app-frontend k8s-manifests)
+
+ # ---------- Preconditions ----------
+ require_tools gh jq git
+```
