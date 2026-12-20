@@ -3793,3 +3793,66 @@ spec:
     matchLabels:
       app.kubernetes.io/name: backend
 ```
+
+## Where is the backend? (a question asked during phase E)
+
+`terraform/app` has a file for the frontend (`frontend.tf`) and one for the database (`database.tf`), but none
+called "backend". That is on purpose: the frontend and the database are **AWS resources** (an S3 bucket, a
+CloudFront distribution, an RDS instance), so Terraform makes them. The running backend is **Kubernetes objects**
+(pods described by a Deployment), so the deploy makes them. Everything **around** the backend is Terraform, spread
+over the phases:
+
+| The backend needs...                | Where it is                                                                          | Made by                    | Phase     |
+| ----------------------------------- | ------------------------------------------------------------------------------------ | -------------------------- | --------- |
+| a place for its image               | ECR repository `helpdesk/backend` (infra tfvars: `ecr_repositories = ["backend"]`)   | Terraform (infra)          | B         |
+| machines to run on                  | EKS, the Karpenter nodes (`node-role=apps`)                                          | Terraform (platform)       | B         |
+| a way in from the browser           | CloudFront `/api/*` → VPC origin → internal NLB → Envoy (`api.tf`, `frontend.tf`)    | Terraform (app)            | C3b       |
+| a database                          | RDS (`database.tf`), and a security group that lets in only the nodes                | Terraform (app)            | C2        |
+| its secrets                         | Secrets Manager (`secrets.tf`, RDS's own) → External Secrets (`external-secrets.tf`) | Terraform (app)            | C4, D2    |
+| its settings                        | the ConfigMap `from-terraform` (`namespace.tf`)                                      | Terraform (app)            | D1        |
+| a namespace and the deploy's rights | `namespace.tf`                                                                       | Terraform (app)            | D1        |
+| something that deploys it           | the CodeBuild project in the VPC (`deploy.tf`), started by GitHub Actions            | Terraform (app)            | C5b       |
+| its image                           | `apps/backend/Dockerfile`, built and pushed by `app-backend.yml` → `ecr-push.yml`    | GitHub Actions             | B4        |
+| **the running backend itself**      | **`k8s/apps/helpdesk/`: Deployment, Service, HTTPRoute, PDB, ServiceAccount**        | **the deploy (CodeBuild)** | **E1, F** |
+
+**Why the running backend is not Terraform** (guide 12, "Kustomize and Terraform?"): the two change at different
+speeds. The infrastructure changes a few times a month; the backend gets a new image with every merge.
+
+| With the Deployment in Terraform                                                            | With the split (chosen)                                                             |
+| ------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| every release is a `terraform apply`, with the rights to change RDS, IAM and CloudFront too | a release needs only the deploy's Role: the objects of one namespace (D1)           |
+| the image tag lives in the Terraform state: every commit is an "infrastructure change"      | the state changes only when the infrastructure does; the tag is in the deploy's log |
+| the plan of a one-line app change also refreshes ~50 AWS resources (minutes)                | a release is a `kubectl apply` of six files (seconds)                               |
+| a failed release and a failed infrastructure change look the same                           | each has its own tool, its own log, its own rights                                  |
+| one tool for everything                                                                     | two tools to learn and keep apart: the price of the split                           |
+
+The same split is the industry's usual one: infrastructure as code for the platform and the cloud resources, a
+deployment tool (CI push, or GitOps pull) for the applications.
+
+## What CodeBuild is, and why it runs in the VPC (a question asked during phase E)
+
+**CodeBuild is an AWS service that runs commands in a fresh container, on demand,** and is billed by the minute.
+It is AWS's own CI runner, like a GitHub Actions runner: not like Terraform. (AWS's own counterpart of Terraform is
+CloudFormation or the CDK.) CodeBuild belongs to AWS's "Code" family (CodePipeline, CodeDeploy...); this project uses
+only CodeBuild, as a runner that can be placed **inside our VPC**.
+
+| Tool           | What it is                                          | In this project                                                     |
+| -------------- | --------------------------------------------------- | ------------------------------------------------------------------- |
+| Terraform      | describes resources; creates, changes, deletes them | all of AWS, plus the cluster's platform side                        |
+| GitHub Actions | runs CI jobs on GitHub's machines (the internet)    | tests, image build and push, the frontend upload, starts the deploy |
+| CodeBuild      | runs CI jobs on AWS's machines (here: in our VPC)   | only the `kubectl apply` of the backend                             |
+
+**Why in the VPC:** not because of the backend itself, but because of **who may talk to the cluster's API**. The
+EKS API accepts only my IP from the internet (`public_access_cidrs`); the cluster's **private** endpoint is reachable
+only from inside the VPC. A deploy has to talk to the API (`kubectl apply`), so it must run where the private endpoint
+is. The other steps do not talk to the cluster, so they stay on GitHub:
+
+| Step                          | Talks to                         | Runs on                  |
+| ----------------------------- | -------------------------------- | ------------------------ |
+| tests, lint, image build      | nothing in AWS                   | GitHub Actions           |
+| image push                    | ECR (a public AWS API)           | GitHub Actions (OIDC)    |
+| frontend upload, invalidation | S3, CloudFront (public AWS APIs) | GitHub Actions (OIDC)    |
+| **backend deploy**            | **the EKS API (private)**        | **CodeBuild in the VPC** |
+
+The alternatives (open the API to the internet, a self-hosted runner, deploying from the laptop) are compared in
+"Phase C5a: A problem found first".

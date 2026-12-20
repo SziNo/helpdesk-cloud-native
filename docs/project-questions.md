@@ -24,6 +24,7 @@ The platform's questions (the cluster, Karpenter, the Gateway, Argo CD...) are i
 12. [Phase D1: the app's place in the cluster](#12-phase-d1-the-apps-place-in-the-cluster)
 13. [Phase D2: External Secrets](#13-phase-d2-external-secrets)
 14. [Phase E1: the backend's manifests](#14-phase-e1-the-backends-manifests)
+15. [Questions asked while building](#15-questions-asked-while-building-not-check-questions)
 
 ---
 
@@ -596,5 +597,40 @@ use at all.
 When a pod is deleted, removing it from the endpoints and stopping it happen at the same time. Without the pause
 gunicorn could stop accepting while Envoy still sends it requests: a few 502 errors in every rollout. The 5 seconds
 let Envoy learn first; then SIGTERM, and gunicorn finishes what is running.
+
+</details>
+
+## 15. Questions asked while building (not check questions)
+
+Questions that came up during the work, with the answers that clarified them.
+
+**15.1** `terraform/app` has `frontend.tf` and `database.tf`. Where is the backend?
+
+<details><summary>Answer</summary>
+
+The frontend and the database are AWS resources (S3, CloudFront, RDS), so Terraform makes them. The running backend is
+Kubernetes objects (a Deployment, its pods), so the deploy makes them (`k8s/apps/helpdesk/`, phases E and F).
+Everything around it is Terraform: the ECR repository, the nodes, the route, the database, the secrets, the settings,
+the namespace and the deploy's rights. The split follows the speed of change: infrastructure a few times a month, the
+backend with every merge. Notes: "Where is the backend?".
+
+</details>
+
+**15.2** Is CodeBuild something like Terraform, only AWS-native?
+
+<details><summary>Answer</summary>
+
+No: CodeBuild runs commands in a fresh container on demand, like a GitHub Actions runner, only on AWS's machines
+(and here inside our VPC). AWS's counterpart of Terraform is CloudFormation (or the CDK). Notes: "What CodeBuild is".
+
+</details>
+
+**15.3** Does CodeBuild run inside the VPC because of the backend?
+
+<details><summary>Answer</summary>
+
+Because of the cluster's API, not the backend. The EKS API accepts only my IP from the internet; its private
+endpoint is reachable only inside the VPC. The deploy must talk to the API (`kubectl apply`), so it runs there. Every
+step that does not talk to the cluster (tests, image build and push, the frontend upload) stays on GitHub Actions.
 
 </details>
