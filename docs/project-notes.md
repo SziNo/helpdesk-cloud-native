@@ -4363,6 +4363,24 @@ kubectl apply -k src/.deploy/app --prune \
 `shellcheck` on the scripts; the buildspec's shell steps run with a fake `kubectl` (the overlay is written as above,
 the wait loop stops at `Complete`); `terraform validate`. The real test is the live phase (H).
 
+### Where the values are (a question asked during phase F)
+
+"Environment" means two different things here: the **environment variables** of the CodeBuild project (like
+`export ECR_REPOSITORY=...` before the build starts), and a GitHub **environment**: a deploy target (`production`)
+with its reviewer, its branch rule, its secrets and variables. Neither puts a real value into the repository:
+
+| What                                                              | In the repository (public)       | Where the real value is                                                              |
+| ----------------------------------------------------------------- | -------------------------------- | ------------------------------------------------------------------------------------ |
+| `ECR_REPOSITORY`, `GITHUB_REPOSITORY`                             | the expression in `deploy.tf`    | the CodeBuild project's settings (AWS) and the Terraform state (S3), after the apply |
+| `CLUSTER_NAME`, `APP_NAMESPACE`, `KUBECTL_VERSION`                | a reference (`var.…`, `local.…`) | the CodeBuild project (AWS); from the local, git-ignored tfvars                      |
+| `AWS_ROLE_DEPLOY_ARN`, `AWS_ROLE_FRONTEND_ARN`, `FRONTEND_BUCKET` | only the name, in `deploy.yml`   | GitHub: secrets of the `production` environment (encrypted, `***` in the logs)       |
+| `DEPLOY_PROJECT_NAME`, `CLOUDFRONT_DISTRIBUTION_ID`               | only the name                    | GitHub: variables of the `production` environment                                    |
+| `COMMIT_SHA`                                                      | nowhere                          | given by GitHub on every run (`github.sha`): public anyway                           |
+| the overlay with the full image address                           | nowhere                          | only in the build's temporary folder, never committed                                |
+
+The same pattern as everywhere in the project: the repository has the **logic** (where a value comes from), the
+**values** stay where they belong.
+
 ### The code, with its comments
 
 `.github/workflows/deploy.yml`

@@ -638,6 +638,17 @@ step that does not talk to the cluster (tests, image build and push, the fronten
 
 </details>
 
+**15.4** In phase F, do we save environment variables in the repository itself?
+
+<details><summary>Answer</summary>
+
+No. The repository has only names and expressions. The CodeBuild project's environment variables are computed by
+Terraform at apply time and stored in AWS (the project's settings, the state in S3). The GitHub `production`
+environment's secrets and variables are set by `github-ci-secrets.sh` and stored in GitHub's settings; the workflow
+only names them (`${{ secrets.… }}`, `${{ vars.… }}`). Notes: "Phase F", "Where the values are".
+
+</details>
+
 ## 16. Phase E2: the migration Job
 
 Notes: "Phase E2: the database migration Job (and the admin user)"
