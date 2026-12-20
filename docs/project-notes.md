@@ -5092,3 +5092,100 @@ resources:
   - serviceaccount.yaml
   - job.yaml
 ```
+
+### Fix 2: the backend's two pods on two nodes (a spot interruption)
+
+**What happened:** a few minutes after the successful deploy, AWS took back the spot node the backend ran on
+(`SpotInterrupted`, a real interruption, not a test). Karpenter did its part: it read the 2-minute warning from its
+interruption queue, started two new nodes and drained the old one. But **both backend pods were on that node**:
+
+```text
+Warning  SpotInterrupted            nodeclaim/default-rrxrn   Spot interruption warning was triggered
+Warning  TerminatingOnInterruption  node/ip-10-0-16-78...     Interruption triggered termination for the Node
+Warning  Unhealthy  pod/backend-...-pxwj7   Readiness probe failed: ... connect: connection refused   (the new pod, starting)
+Normal   Evicted    pod/backend-...-5fdjl   Evicted pod: Forceful Termination                          (the last old pod)
+```
+
+The PodDisruptionBudget (`minAvailable: 1`) let Karpenter evict only the first pod. The second had to wait until the
+replacement was ready, but the 2 minutes ran out first, and a **forced termination does not wait for the PDB**: for a
+few seconds no backend pod answered.
+
+**Why on one node:** the Deployment spread its pods only over the **zones**, and only as a preference
+(`ScheduleAnyway`). At the deploy there was one apps node, so both pods went to it. Nothing said "not the same node".
+
+**The fix:** a second spread rule, by node, as a rule (`DoNotSchedule`). If the apps nodes have no room for the
+second pod elsewhere, the pod waits and Karpenter starts a node for it. The zone rule stays a preference.
+
+| Option                                                      | Chosen? | Why                                                                                                                          |
+| ----------------------------------------------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| **spread by `kubernetes.io/hostname`, `DoNotSchedule`**     | **yes** | one interruption takes at most one pod; the PDB then has room to work; Karpenter understands the rule and starts a node      |
+| the same with `ScheduleAnyway`                              | no      | a preference: with one node the scheduler stacks them again, exactly what happened                                           |
+| pod anti-affinity (`requiredDuringScheduling...`, hostname) | no      | the same effect for two pods, but it does not scale: with 3 pods on 2 nodes the third can never schedule; a spread allows it |
+| on-demand nodes for the backend                             | no      | no interruptions, but 3-4 times the price; the spread makes spot safe enough for two stateless pods                          |
+| more replicas, no rule                                      | no      | more pods can still all land on one node                                                                                     |
+
+**`matchLabelKeys: [pod-template-hash]`:** each rule counts only the pods of the same version. During a rollout
+(`maxSurge: 1`) the new pods spread among themselves, and the old ones, which are going away, do not block them. This
+is what the Kubernetes documentation advises for Deployments.
+
+**The price:** always at least two apps nodes, so one small spot node more (~0.04 USD/hour). The README's cost line
+and `cost-estimate.sh --app-nodes 2` say so.
+
+**Checked before the merge:** the NodePool's limit has room (16 CPU allowed, 4 used), so the rule cannot leave a pod
+`Pending` for lack of capacity:
+
+```bash
+kubectl get nodepool default -o jsonpath='{"limits: "}{.spec.limits}{"\nused:   "}{.status.resources}{"\n"}'
+```
+
+**An event that looked alarming but was not:** `Unconsolidatable ... all available instance types exceed limits for
+nodepool` came while the old and the new nodes ran side by side during the interruption: Karpenter's consolidation
+simulation saw no cheaper way to repack Prometheus and Loki at that moment. It is a "not now", not an error.
+
+**The lesson:** a PDB protects against **voluntary** disruptions (a drain, a consolidation) only as long as there is
+time. A spot interruption gives 2 minutes; after that nothing waits. High availability needs the replicas on
+different nodes first, and the PDB second.
+
+#### The code, with its comments
+
+`k8s/apps/helpdesk/deployment.yaml` (the changed lines)
+
+```yaml
+      topologySpreadConstraints:
+        # Never two pods on the same node (phase H): a spot interruption takes one node, so at most one pod. If the
+        # apps nodes have no room for the second pod, Karpenter starts a new node rather than stacking them.
+        # Both pods on one node lost the backend for a few seconds in the live test: Karpenter evicted the first pod
+        # by the PDB, but the 2-minute spot warning ran out before the new pod was ready, and the second one was
+        # terminated by force (a forced termination does not wait for the PDB).
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: backend
+          # Count only the pods of the same version: during a rollout the new pods spread among themselves, the
+          # old ones being replaced do not block them (the Kubernetes docs' advice for Deployments).
+          matchLabelKeys:
+            - pod-template-hash
+        # Spread over the zones when possible (a zone failure keeps one), but still schedule if only one zone has
+        # room: a preference, not a rule.
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: backend
+          matchLabelKeys:
+            - pod-template-hash
+```
+
+### Steps 6-7 of the README: what the live test confirmed
+
+- **A merge deploys by itself:** the H1 merge changed `k8s/`, so `deploy.yml` started on the push, and GitHub
+  e-mailed the approval link. A second run by hand would have deployed twice. The README's step 6 says so now.
+- **The second deploy took 1 min 36 s** (the first, failed one waited 5 minutes for the Job's deadline).
+- **Step 7 passed:** the smoke test (10 of 10, the internal Gateway tested from a pod); the browser (register, a
+  ticket, a note, F5 on the ticket's address stays: the CloudFront function); the API with curl (`401` without a
+  token, a ticket created, the list shows only the user's own); the NLB unreachable from outside; the deploy's group
+  may create Deployments but not read Secrets.
+- **The README's times** were too high: `apply-all.sh` ran in about 36 minutes (infra ~16, app ~14), not 60-70.
