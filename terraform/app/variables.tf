@@ -105,3 +105,9 @@ variable "external_secrets_chart_version" {
     error_message = "external_secrets_chart_version must be an exact version like 1.2.0 (no range, no v)."
   }
 }
+
+# ---------- The Grafana dashboard (phase G) ----------
+variable "enable_grafana_dashboard" {
+  description = "Load the backend's dashboard into Grafana: only with the platform's observability on."
+  type        = bool
+}
