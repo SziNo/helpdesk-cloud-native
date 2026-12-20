@@ -6,8 +6,9 @@ that never touch git, keyless CI/CD, logs and metrics. The cluster underneath co
 [eks-platform-template](https://github.com/SziNo/eks-platform-template); this repository adds the application and
 everything around it.
 
-> **Status:** phase A is done (the application and its CI). The AWS parts are built next, phase by phase, then run
-> live together. See the [roadmap](#roadmap).
+> **Status:** phases A-G are done: the application, its CI, every AWS part, the manifests, the deploy and the
+> dashboard are written and checked offline. Next: the live test (H), which runs everything together for the first
+> time. See the [roadmap](#roadmap) and [Run it on AWS, step by step](#run-it-on-aws-step-by-step).
 
 | Part          | Stack                                                                                                      |
 | ------------- | ---------------------------------------------------------------------------------------------------------- |
@@ -147,21 +148,211 @@ npm ci
 npm run dev
 ```
 
-## Run it on AWS
+## Run it on AWS, step by step
 
-Filled in phase by phase. The platform part is the template's, step by step in its
-[README](https://github.com/SziNo/eks-platform-template#step-by-step-on-your-aws-account):
+> Written before the first live run (phase H): the live test confirms every step, and this section is corrected
+> where it is wrong. The platform part is the template's; its README has the longer version of steps 0-4 and 9:
+> [eks-platform-template, "Step by step"](https://github.com/SziNo/eks-platform-template#step-by-step-on-your-aws-account).
 
-The settings are in a git-ignored `terraform.tfvars` per root (copy the `.example`): `helpdesk`, 2 zones, 1 NAT
-gateway, observability on, GitOps off, one ECR repository (`backend`), the Gateway internal; and one more root,
-`terraform/app` (the database, the bucket, CloudFront, the secrets, the roles, the deploy build). Every value and why:
-[project-notes, "Phase B"](docs/project-notes.md#phase-b-the-platforms-settings-and-the-image-pipeline).
+### 0. What you need
+
+**Accounts**
+
+| What             | Why                                                                                                        |
+| ---------------- | ---------------------------------------------------------------------------------------------------------- |
+| an AWS account   | an identity with `AdministratorAccess` (an IAM user with MFA, or IAM Identity Center): never the root user |
+| a GitHub account | your own copy of this repository: the CI and the deploy trust only YOUR repository (OIDC)                  |
+
+**Tools** (Linux, macOS or WSL)
+
+| Tool                | Version                                        | Check                      | For                                                                       |
+| ------------------- | ---------------------------------------------- | -------------------------- | ------------------------------------------------------------------------- |
+| Terraform           | 1.16.x                                         | `terraform version`        | every root                                                                |
+| AWS CLI             | v2                                             | `aws --version`            | the scripts, the Terraform login to EKS                                   |
+| kubectl             | within one minor version of the cluster (1.37) | `kubectl version --client` | checks, the smoke test                                                    |
+| Helm                | 3.x                                            | `helm version`             | the charts (Terraform uses its own copy; the CLI for looking up versions) |
+| GitHub CLI          | 2.x                                            | `gh --version`             | the repository settings, the CI secrets                                   |
+| jq, curl, git       | any recent                                     | `jq --version`             | the scripts                                                               |
+| Docker, Node 26, uv | see "Versions"                                 | `docker --version`         | only to run the app locally and its tests                                 |
+
+**The files you create** (all git-ignored, from the `.example` next to them):
+
+| File                                   | For                                 | From                                                      |
+| -------------------------------------- | ----------------------------------- | --------------------------------------------------------- |
+| `terraform/bootstrap/terraform.tfvars` | the state bucket                    | `terraform.tfvars.example`                                |
+| `terraform/infra/terraform.tfvars`     | VPC, EKS, ECR, the CI roles         | `terraform.tfvars.example`                                |
+| `terraform/platform/terraform.tfvars`  | controllers, Gateway, observability | `terraform.tfvars.example`                                |
+| `terraform/app/terraform.tfvars`       | the app's AWS parts                 | `terraform.tfvars.example`                                |
+| `.env`                                 | only `docker compose` locally       | `.env.example` (`POSTGRES_PASSWORD`, `DJANGO_SECRET_KEY`) |
+| `apps/backend/.env`                    | only the development mode           | `apps/backend/.env.example`                               |
+| `terraform/*/backend.hcl`              | the remote state                    | nothing: `apply-all.sh` writes it                         |
+
+On AWS no `.env` is used: the settings come from Terraform (a ConfigMap) and the secrets from Secrets Manager.
+
+**Cost** while it runs (eu-west-1, `./scripts/cost-estimate.sh --app-nodes 1` prints it line by line from your tfvars):
+**~0.38 USD/hour**, ~9 USD for a day forgotten. Always finish with step 8.
+
+### 1. Log in
 
 ```bash
-./scripts/cost-estimate.sh --app-nodes 1   # what it costs per hour: 0.384 USD/h with the database and the secrets (phase C4)
-./scripts/apply-all.sh                     # bootstrap -> infra -> platform -> app (~60-70 minutes)
-./scripts/smoke-test.sh                    # the platform works (the internal Gateway is tested from a pod)
-./scripts/teardown.sh                      # the app first, then everything else (~45-55 minutes)
+aws configure                        # or: aws configure sso && aws sso login --profile <p> && export AWS_PROFILE=<p>
+aws sts get-caller-identity          # your ARN: cluster_admin_principal_arns (step 3)
+gh auth login && gh auth status
+```
+
+### 2. Your own copy of the repository
+
+```bash
+gh repo fork SziNo/helpdesk-cloud-native --clone --default-branch-only
+cd helpdesk-cloud-native
+gh api repos/<you>/helpdesk-cloud-native --jq '"repo:\(.owner.login)@\(.owner.id)/\(.name)@\(.id)"'   # step 3
+```
+
+The last line prints the OIDC subject of YOUR copy: the CI and deploy roles trust only that. A fork starts with
+GitHub Actions switched off: Actions tab → "I understand my workflows, go ahead and enable them".
+
+### 3. Fill in your values
+
+```bash
+for root in bootstrap infra platform app; do
+  cp terraform/$root/terraform.tfvars.example terraform/$root/terraform.tfvars
+done
+```
+
+Every value is explained in the `.example` files. What this project needs (why: [project-notes, "Phase B"](docs/project-notes.md#phase-b-the-platforms-settings-and-the-image-pipeline)):
+
+| Value                                                                         | Where                | Set it to                                                                                                                        |
+| ----------------------------------------------------------------------------- | -------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `project_name`, `owner`, `region`                                             | all four             | the same everywhere; `owner` a short handle, never an e-mail                                                                     |
+| `public_access_cidrs`                                                         | infra                | your IP: `curl -s https://checkip.amazonaws.com` + `/32`                                                                         |
+| `cluster_admin_principal_arns`                                                | infra                | `aws sts get-caller-identity --query Arn --output text`                                                                          |
+| `github_oidc_subject_prefix`                                                  | infra **and** app    | the line printed in step 2                                                                                                       |
+| `create_github_oidc_provider`                                                 | infra                | `false` if `aws iam list-open-id-connect-providers` lists GitHub's, else `true`                                                  |
+| `state_bucket_name`                                                           | infra                | `<project_name>-tfstate-<account id>-<region>`                                                                                   |
+| `az_count = 2`, `single_nat_gateway = true`, `ecr_repositories = ["backend"]` | infra                | the project's setting (2 zones: the minimum of RDS)                                                                              |
+| `cluster_name`                                                                | platform **and** app | `<project_name>-eks`                                                                                                             |
+| `enable_observability = true`, `enable_gitops = false`                        | platform             | the project's setting                                                                                                            |
+| `gateway = { name = "public", scheme = "internal" }`                          | platform             | **internal**: CloudFront reaches it through a VPC origin, nothing else can                                                       |
+| `kubectl_version`                                                             | app                  | the cluster's minor, newest patch: `curl -fsSL https://dl.k8s.io/release/stable-1.37.txt`                                        |
+| `external_secrets_chart_version`                                              | app                  | `helm search repo external-secrets/external-secrets` (after `helm repo add external-secrets https://charts.external-secrets.io`) |
+| `enable_grafana_dashboard`                                                    | app                  | the same as `enable_observability`                                                                                               |
+
+`apply-all.sh` checks most of these against each other before it builds anything.
+
+### 4. Repository settings (once)
+
+```bash
+./scripts/github-setup.sh
+```
+
+Protections, the ruleset with the **seven** required checks, the `production` environment (you as reviewer, only
+`main`), the variables `AWS_REGION` and `PROJECT_NAME`. Idempotent: safe to run again.
+
+### 5. Build the environment
+
+```bash
+./scripts/cost-estimate.sh --app-nodes 1   # ~0.38 USD/h
+./scripts/apply-all.sh                     # ~60-70 minutes; read every plan, Enter alone means NO
+```
+
+| Phase     | What                                                                                                                                                       | Time       |
+| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- |
+| checks    | tools, the four tfvars against each other, your IP, the Gateway internal, the cost                                                                         | seconds    |
+| bootstrap | the state bucket                                                                                                                                           | ~1 min     |
+| infra     | VPC, EKS, the system nodes, ECR, the CI roles; `y` connects GitHub Actions                                                                                 | ~20 min    |
+| platform  | LB controller, Karpenter, the internal Gateway, observability                                                                                              | ~8-10 min  |
+| app       | RDS, S3 + CloudFront + its VPC origin, secrets, roles, the deploy build, External Secrets, the namespace, the dashboard; `y` connects the deploy to GitHub | ~20-30 min |
+| summary   | nodes, pods, the app's address, the command for the admin password                                                                                         |            |
+
+### 6. The first deploy
+
+```bash
+gh workflow run deploy.yml --ref main      # the image, then the deploy waits for your approval
+sleep 20
+run_id=$(gh run list --workflow deploy.yml --limit 1 --json databaseId --jq '.[0].databaseId')
+env_id=$(gh api repos/<you>/helpdesk-cloud-native/environments/production --jq .id)
+gh api -X POST "repos/<you>/helpdesk-cloud-native/actions/runs/$run_id/pending_deployments" \
+  -F "environment_ids[]=$env_id" -f state=approved -f comment="first deploy"
+gh run watch "$run_id"                     # the image, the CodeBuild log, the frontend upload
+```
+
+(Approving in the browser works too: the run's page → Review deployments.) From now on every merge that changes
+`apps/` or `k8s/` deploys the same way.
+
+### 7. Check that it works
+
+**The platform:**
+
+```bash
+./scripts/smoke-test.sh                    # the internal Gateway is tested from a pod inside the VPC
+```
+
+**The app in a browser:**
+
+```bash
+terraform -chdir=terraform/app output -raw frontend_url     # https://<id>.cloudfront.net
+```
+
+Open it, register, create a ticket, add a note. Reload the page on a ticket's address: it must stay (the SPA routing).
+
+**The API from the command line:**
+
+```bash
+URL=$(terraform -chdir=terraform/app output -raw frontend_url)
+curl -s -o /dev/null -w '%{http_code}\n' "$URL/api/users/me"     # 401: the API answers, it wants a token
+TOKEN=$(curl -s -X POST "$URL/api/users" -H 'Content-Type: application/json' \
+  -d '{"name":"Test","email":"test@example.com","password":"Correct-Horse-42"}' | jq -r .token)
+curl -s -X POST "$URL/api/tickets" -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"product":"iPad","description":"A test ticket"}' | jq .
+curl -s "$URL/api/tickets" -H "Authorization: Bearer $TOKEN" | jq length     # 1
+```
+
+**The admin** at `$URL/api/admin/`: e-mail `admin@example.com`, the password from Secrets Manager:
+
+```bash
+aws secretsmanager get-secret-value --secret-id "$(terraform -chdir=terraform/app output -raw app_secret_name)" \
+  --query SecretString --output text | jq -r .DJANGO_SUPERUSER_PASSWORD
+```
+
+**What is running, and what is closed:**
+
+```bash
+kubectl -n helpdesk get pods,jobs,externalsecrets      # backend 2/2 Running, migrate Complete, SecretSynced
+# The NLB is internal: no answer from your machine
+NLB=$(kubectl -n envoy-gateway-system get svc -l gateway.envoyproxy.io/owning-gateway-name=public \
+  -o jsonpath='{.items[0].status.loadBalancer.ingress[0].hostname}')
+curl -s --max-time 5 "http://$NLB/api/users/me" || echo "not reachable from here: as it should be"
+# The deploy's rights: its group may apply the app, but may not read secrets
+kubectl auth can-i create deployments -n helpdesk --as=check --as-group=helpdesk-deployers   # yes
+kubectl auth can-i get secrets        -n helpdesk --as=check --as-group=helpdesk-deployers   # no
+```
+
+**The dashboard:**
+
+```bash
+terraform -chdir=terraform/platform output -raw grafana_admin_password    # user: admin
+kubectl -n monitoring port-forward svc/kube-prometheus-stack-grafana 3000:80
+# http://localhost:3000 → Dashboards → "Helpdesk backend" (after a few requests to the app)
+```
+
+### 8. Destroy everything
+
+```bash
+./scripts/teardown.sh                      # type the project name once; ~45-55 minutes
+```
+
+The app root first (CloudFront, its VPC origin, RDS, the secrets, the roles), then the platform, the infrastructure
+and the state bucket. At the end it lists what could still cost money (it must be empty), the RDS instances and the
+CloudFront distributions included.
+
+### 9. Cost guardian (recommended, once)
+
+A budget, a daily anomaly check and an hourly "something is still running" mail, independent of the environment:
+`terraform/account/`, the same as the template's step 9.
+
+```bash
+cp terraform/account/terraform.tfvars.example terraform/account/terraform.tfvars
+./scripts/cost-guardian.sh apply && ./scripts/cost-guardian.sh test
 ```
 
 ## CI/CD

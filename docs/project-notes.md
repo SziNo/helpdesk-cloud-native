@@ -4957,3 +4957,25 @@ enable_grafana_dashboard = true
 
 The dashboard's JSON is not repeated here (over 400 lines of panel settings): it is in
 `terraform/app/dashboards/helpdesk-backend.json`, and its queries are in the panels table above.
+
+## The README: "Run it on AWS, step by step" (before phase H)
+
+The root README's AWS section was a short list of four commands. Before the live test it became a full walkthrough,
+the same shape as the template's "Step by step" (steps 0-9), but for this project:
+
+| Step | What it covers                                                                                                                                                      |
+| ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 0    | accounts, tools (with the check command), **every file a reader creates** (four tfvars, two `.env`, `backend.hcl`), the cost                                        |
+| 1-2  | logging in; a fork, and the command that prints the fork's OIDC subject (the roles trust only that repository)                                                      |
+| 3    | the values that differ per person, and the project's own settings (the internal Gateway, 2 zones, the app root's versions)                                          |
+| 4-5  | `github-setup.sh` (seven checks), `apply-all.sh` with the time of each phase                                                                                        |
+| 6    | the first deploy: `gh workflow run`, the approval through the API (or the browser)                                                                                  |
+| 7    | **how to check that it works**: the browser, the API with curl, the admin, what is running, that the NLB is closed from outside, the deploy's rights, the dashboard |
+| 8-9  | the teardown; the cost guardian                                                                                                                                     |
+
+**Why now, before the live test:** the live test (H) goes through these steps one by one, so the walkthrough is its
+script. Every step that turns out wrong is corrected in the README in the same pull request as its fix. The section
+says so at its top.
+
+**What is not repeated from the template:** the long explanations of the AWS account, quotas, SSO and the cost
+guardian's options: the section links to the template's README for those.
