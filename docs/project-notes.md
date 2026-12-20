@@ -3493,3 +3493,303 @@ variable "external_secrets_chart_version" {
 #   helm repo add external-secrets https://charts.external-secrets.io && helm search repo external-secrets/external-secrets
 external_secrets_chart_version = "3.0.0"
 ```
+
+## Phase E1: the backend's manifests (Kustomize)
+
+The objects the deploy build (C5b, filled in F) applies with every release: the backend's Deployment and what it
+needs around it. Plain YAML, held together by a `kustomization.yaml`; no templates (guide 12: our own app →
+Kustomize). Phase E is split: **E1** (here) the running backend; **E2** the database migration Job; **E3** a CI
+check (kubeconform) for these files.
+
+```text
+k8s/apps/helpdesk/
+├── kustomization.yaml   the list, the namespace, the common label
+├── serviceaccount.yaml  the backend's identity: no API token mounted
+├── deployment.yaml      2 pods, restricted pod security, probes, resources
+├── service.yaml         backend:80 -> the pods' :8080
+├── httproute.yaml       /api on the platform's Gateway -> backend:80
+└── pdb.yaml             a node drain takes at most one pod at a time
+```
+
+**What the pods get, and from where** (all made before the deploy, by Terraform):
+
+| Environment variable                                                                                | From                                    | Phase |
+| --------------------------------------------------------------------------------------------------- | --------------------------------------- | ----- |
+| `DB_HOST`, `DB_PORT`, `DB_NAME`, `PGSSLMODE`, `DJANGO_ALLOWED_HOSTS`, `DJANGO_CSRF_TRUSTED_ORIGINS` | ConfigMap `from-terraform` (`envFrom`)  | D1    |
+| `DB_USER`, `DB_PASSWORD`                                                                            | Secret `db-credentials` (`envFrom`)     | D2    |
+| `DJANGO_SECRET_KEY`                                                                                 | Secret `app-secrets`, this one key only | D2    |
+| `WEB_CONCURRENCY`                                                                                   | the Deployment itself                   | E1    |
+
+### The decisions
+
+| Decision                    | Chosen                                                                                 | Rejected, and why                                                                                                                                      |
+| --------------------------- | -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Where the files are         | `k8s/apps/helpdesk/`, `namespace: helpdesk` (the folder's name)                        | a folder of its own outside `k8s/apps`: the template's GitOps rules (one folder = one namespace) would not fit if the project ever switched to Argo CD |
+| The image in git            | only a name (`image: backend`); the deploy sets registry and tag                       | the full ECR address: the registry's name has the account ID in it, and this repository is public                                                      |
+| Replicas                    | 2, `maxUnavailable: 0`, `maxSurge: 1`                                                  | 1: every rollout and every node replacement is an outage; an HPA: a lab with one user, the next step after the live test                               |
+| `app-secrets` in the server | only `DJANGO_SECRET_KEY` (`secretKeyRef`)                                              | `envFrom` the whole Secret: the admin's password would be in every server process's environment, for no use                                            |
+| Probes                      | readiness `/readyz` (checks the database), liveness `/healthz` (does not)              | the database in the liveness probe: a short database outage would restart every pod at once, making the outage longer                                  |
+| CPU and memory              | requests 250m / 256Mi, a memory limit of 512Mi, no CPU limit                           | a CPU limit: throttles a pod even when the node is idle; no memory limit: a leak can take the whole node                                               |
+| Pod security                | every `restricted` field set; `readOnlyRootFilesystem`, `/tmp` as a small `emptyDir`   | the minimum to pass `restricted`: a writable root filesystem lets an attacker change the code at runtime                                               |
+| The API token               | `automountServiceAccountToken: false` on the ServiceAccount and the pod                | the default (mounted): a broken pod would hand its Kubernetes token to whoever broke it                                                                |
+| A clean stop                | `preStop: sleep 5` (the native action) + gunicorn's 20 s graceful timeout < 30 s grace | no preStop: Envoy may still send a request to a pod that is already closing (a 502); `sleep` in a shell: the slim image needs no shell for it          |
+| Spreading                   | `topologySpreadConstraints` over zones, `ScheduleAnyway`                               | `DoNotSchedule`: if one zone has no room, the second pod would stay Pending                                                                            |
+| The route                   | `PathPrefix: /api`, no `hostnames`                                                     | the CloudFront domain as hostname: it changes with every build; the Gateway is internal anyway (C3b)                                                   |
+| PodDisruptionBudget         | `minAvailable: 1`                                                                      | none: Karpenter's consolidation could drain both pods' nodes at once                                                                                   |
+
+### How it works
+
+**Restricted pod security, field by field.** The namespace refuses a pod that misses any of these (D1); each is marked
+`(restricted)` in `deployment.yaml`:
+
+```yaml
+securityContext: # the pod
+  runAsNonRoot: true
+  seccompProfile:
+    type: RuntimeDefault
+containers:
+  - securityContext: # the container
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop: ["ALL"]
+```
+
+**Ready and alive are different questions.** Not ready (the database is down): Envoy stops sending traffic to the
+pod, nothing restarts. Not alive (the process hangs): the kubelet restarts the container. The app answers both before
+Django's host check (`HealthCheckMiddleware`), so the kubelet's IP as Host is fine (D1).
+
+**A stop without lost requests:**
+
+```text
+pod deleted ─► removed from the endpoints (Envoy learns it within seconds)
+            └► preStop: sleep 5 s ─► SIGTERM ─► gunicorn finishes running requests (≤ 20 s) ─► exit
+                                                                       SIGKILL at 30 s only if it did not
+```
+
+**Checked before the commit:** `kubeconform -strict` against the Kubernetes 1.33 schemas (the Deployment, the
+Service, the ServiceAccount, the PDB) and the Gateway API's schema from the CRDs catalog (the HTTPRoute): all valid.
+Phase E3 runs the same check in CI on the Kustomize output.
+
+### The code, with its comments
+
+`k8s/apps/helpdesk/kustomization.yaml`
+
+```yaml
+# The backend's objects in the helpdesk namespace. The deploy build applies them (CodeBuild, phase F):
+#   kustomize edit set image backend=<ECR registry>/helpdesk/backend:<commit SHA>   (the image: not in git,
+#   the registry's address has the account ID in it)
+#   kubectl apply -k k8s/apps/helpdesk
+# NOT here, on purpose (Terraform made them, phases D1 and D2): the namespace and its labels, the deploy's Role,
+# the ConfigMap from-terraform, the Secrets db-credentials and app-secrets.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# The folder's name: the same rule as the template's GitOps folders (k8s/apps/README.md), so this folder would
+# also work if the project ever switched to Argo CD.
+namespace: helpdesk
+
+# On every object, for kubectl get -l and for the deploy's --prune (only objects with this label are pruned).
+# Not on the selectors: a Deployment's selector cannot be changed later.
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: helpdesk
+    includeSelectors: false
+
+resources:
+  - serviceaccount.yaml
+  - deployment.yaml
+  - service.yaml
+  - httproute.yaml
+  - pdb.yaml
+```
+
+`k8s/apps/helpdesk/serviceaccount.yaml`
+
+```yaml
+# The backend's own identity in the cluster. It needs no Kubernetes API access and no AWS role (the database
+# password arrives as a Secret, D2), so no token is mounted into its pods: nothing to steal from a broken pod.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: backend
+automountServiceAccountToken: false
+```
+
+`k8s/apps/helpdesk/deployment.yaml`
+
+```yaml
+# The Django backend (gunicorn on :8080). Every field that the namespace's "restricted" pod security asks for is
+# marked (restricted): without it the pod is refused at creation (D1).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend
+  labels:
+    app.kubernetes.io/name: backend
+spec:
+  # Two pods: one can be replaced (a rollout, a node going away) while the other answers.
+  replicas: 2
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: backend
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # A new pod first, then an old one goes: never fewer than two ready pods during a rollout.
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: backend
+    spec:
+      serviceAccountName: backend
+      automountServiceAccountToken: false
+      # The Karpenter nodes: the two system nodes are full (the platform's rule, live test 2).
+      nodeSelector:
+        node-role: apps
+      # Spread the two pods over the zones when possible (a zone failure keeps one), but still schedule them if
+      # only one zone has room.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: backend
+      # gunicorn's graceful_timeout is 20 s (gunicorn.conf.py): it must finish before the SIGKILL at 30 s.
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true # (restricted) the image's user is 10001; a root image would be refused
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault # (restricted) the container runtime's default system call filter
+      containers:
+        - name: backend
+          # A name only: the deploy sets the real image (kustomize edit set image, see kustomization.yaml).
+          image: backend
+          ports:
+            - name: http
+              containerPort: 8080
+          # Every key of these three objects becomes an environment variable (the names settings.py reads).
+          envFrom:
+            - configMapRef:
+                name: from-terraform # DB_HOST, DB_PORT, DB_NAME, PGSSLMODE, DJANGO_ALLOWED_HOSTS, ... (D1)
+            - secretRef:
+                name: db-credentials # DB_USER, DB_PASSWORD (D2, from the secret RDS keeps)
+          env:
+            # One key of app-secrets only: DJANGO_SUPERUSER_PASSWORD is for the migration Job, not for the server.
+            - name: DJANGO_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: app-secrets
+                  key: DJANGO_SECRET_KEY
+            # gunicorn's worker count (gunicorn.conf.py): matches the CPU request below.
+            - name: WEB_CONCURRENCY
+              value: "2"
+          resources:
+            # What the scheduler reserves on a node.
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            # A memory limit (a leak ends in a restart, not a full node), no CPU limit (it would only throttle a
+            # pod that the node could serve; the request already guarantees its share).
+            limits:
+              memory: 512Mi
+          # Ready = can serve: /readyz checks the database. Not ready -> no traffic from Envoy, no restart.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+          # Alive = the process answers: /healthz does not touch the database, so a database outage does not
+          # restart every pod at once.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 20
+            failureThreshold: 3
+          lifecycle:
+            # A few seconds for Envoy to remove the pod from its endpoints before gunicorn stops accepting.
+            # The native sleep action: no shell or sleep binary needed in the image.
+            preStop:
+              sleep:
+                seconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false # (restricted)
+            capabilities:
+              drop: ["ALL"] # (restricted) no Linux capabilities at all
+            readOnlyRootFilesystem: true # the code cannot be changed at runtime; writable: /tmp and /dev/shm only
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp # Django's temporary files (large uploads); gunicorn uses /dev/shm
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+```
+
+`k8s/apps/helpdesk/service.yaml`
+
+```yaml
+# A stable name and port for the backend pods: the HTTPRoute sends to it. ClusterIP: reachable only inside the
+# cluster; the way in from outside is CloudFront -> the NLB -> Envoy -> this Service.
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: backend
+  ports:
+    - name: http
+      port: 80
+      targetPort: http # the container port's name (8080): the number can change in one place
+```
+
+`k8s/apps/helpdesk/httproute.yaml`
+
+```yaml
+# /api on the platform's Gateway -> the backend. CloudFront sends /api/* here (C3b); everything else goes to S3.
+# The Gateway accepts this route only because the namespace has gateway-access=true (D1).
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: backend
+spec:
+  parentRefs:
+    - name: public # the Gateway (platform tfvars: gateway.name)
+      namespace: gateway
+      sectionName: http # its listener (port 80)
+  # No hostnames: the Host is CloudFront's domain, which changes with every build. The Gateway is internal
+  # (C3b): only CloudFront's VPC origin reaches it.
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /api # /api, /api/... (the API, the admin, the admin's static files); not /apifoo
+      backendRefs:
+        - name: backend
+          port: 80
+```
+
+`k8s/apps/helpdesk/pdb.yaml`
+
+```yaml
+# A voluntary disruption (Karpenter replacing a node, a node drain) may take only one pod at a time: at least one
+# backend pod stays. A spot interruption is not voluntary: the two pods in two zones (deployment.yaml) cover that.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: backend
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: backend
+```

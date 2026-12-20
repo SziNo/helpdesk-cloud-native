@@ -1,0 +1,26 @@
+# The backend's objects in the helpdesk namespace. The deploy build applies them (CodeBuild, phase F):
+#   kustomize edit set image backend=<ECR registry>/helpdesk/backend:<commit SHA>   (the image: not in git,
+#   the registry's address has the account ID in it)
+#   kubectl apply -k k8s/apps/helpdesk
+# NOT here, on purpose (Terraform made them, phases D1 and D2): the namespace and its labels, the deploy's Role,
+# the ConfigMap from-terraform, the Secrets db-credentials and app-secrets.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# The folder's name: the same rule as the template's GitOps folders (k8s/apps/README.md), so this folder would
+# also work if the project ever switched to Argo CD.
+namespace: helpdesk
+
+# On every object, for kubectl get -l and for the deploy's --prune (only objects with this label are pruned).
+# Not on the selectors: a Deployment's selector cannot be changed later.
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: helpdesk
+    includeSelectors: false
+
+resources:
+  - serviceaccount.yaml
+  - deployment.yaml
+  - service.yaml
+  - httproute.yaml
+  - pdb.yaml
