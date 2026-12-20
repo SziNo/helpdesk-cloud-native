@@ -24,7 +24,8 @@ from the EKS platform template.
 ```text
 apps/backend/
 ├── pyproject.toml, uv.lock   dependencies (managed by uv), ruff and pytest settings
-├── manage.py                 Django's command line (migrate, createsuperuser, runserver)
+├── manage.py                 Django's command line (migrate, createsuperuser, runserver,
+│                             ensure_superuser: accounts/management/commands/)
 ├── gunicorn.conf.py          production server settings
 ├── Dockerfile, .dockerignore
 ├── config/                   settings.py, settings_test.py, urls.py, wsgi.py,
@@ -339,7 +340,10 @@ WhiteNoise at `/api/static/`, so the CloudFront rule `/api/*` reaches them too.
 
 - **Users:** search by e-mail and name, filter by staff / active. Create the first one with
   `python manage.py createsuperuser` (locally: `docker compose exec backend python manage.py
-  createsuperuser`).
+  createsuperuser`). On AWS the migration Job does it before every rollout with
+  `python manage.py ensure_superuser`: it reads `DJANGO_SUPERUSER_EMAIL`, `DJANGO_SUPERUSER_NAME`,
+  `DJANGO_SUPERUSER_PASSWORD`, creates the user if it is missing and changes nothing if it exists
+  (`createsuperuser --noinput` would fail from the second deploy on).
 - **Tickets:** list filter by status and product, search by description, id or the customer's
   e-mail; the notes are shown below the ticket, and a staff user can add an answer there.
 - **Notes:** filter by staff / customer, search by text.

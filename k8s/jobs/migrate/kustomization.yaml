@@ -1,0 +1,22 @@
+# The database migration, run by the deploy build BEFORE the backend's rollout (phase F):
+#   kubectl -n helpdesk delete job migrate --ignore-not-found       (a Job cannot be changed, only replaced)
+#   kustomize edit set image backend=<ECR registry>/helpdesk/backend:<commit SHA>   (the same image as the rollout)
+#   kubectl apply -k k8s/jobs/migrate
+#   kubectl -n helpdesk wait --for=condition=complete job/migrate --timeout=5m
+# Not in k8s/apps/helpdesk: that folder is applied with --prune, which would delete a finished Job, and the
+# Job must have finished BEFORE the new pods start.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: helpdesk
+
+# part-of: the same app; component: migration, so the app's --prune (phase F) can leave it alone
+# (-l 'app.kubernetes.io/part-of=helpdesk,app.kubernetes.io/component!=migration').
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: helpdesk
+      app.kubernetes.io/component: migration
+    includeSelectors: false
+
+resources:
+  - job.yaml
