@@ -1,0 +1,130 @@
+# The deployment: after every merge that changes the app or its manifests, or by hand (Actions tab).
+#   1. image:  the backend image of this commit to ECR (the template's ecr-push.yml; skipped if already there)
+#   2. deploy: one job, ONE approval (environment production):
+#        backend:  start the CodeBuild build inside the VPC (migration Job, kubectl apply, rollout) and follow it
+#        frontend: build the React app, upload it to the private bucket, refresh CloudFront's cache
+# Off (skipped, grey) while vars.CI_AWS_ENABLED is not 'true': nothing runs in AWS.
+# Replaces app-backend.yml (phase B4): the image is now the first step of the deploy.
+name: deploy
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - apps/**
+      - k8s/**
+      - .github/workflows/deploy.yml
+      - .github/workflows/ecr-push.yml
+  # By hand: deploys the current main again (e.g. after a new build of the lab, when nothing changed in git)
+  workflow_dispatch:
+
+permissions: {}
+
+# One deploy at a time, in order: a newer merge waits for the running deploy instead of cancelling it halfway.
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+jobs:
+  # ---------- 1. The image of this commit ----------
+  image:
+    permissions:
+      contents: read
+      id-token: write # passed on to ecr-push.yml: the OIDC token for AWS
+    # zizmor (self-repository, low) suggests GitHub's newer `$/` form; `./` means the same (B4).
+    uses: ./.github/workflows/ecr-push.yml # zizmor: ignore[self-repository]
+    with:
+      app: backend
+    secrets:
+      # A repository secret: ecr-push runs without an environment (its role trusts ...:ref:refs/heads/main).
+      AWS_ROLE_ECR_PUSH_ARN: ${{ secrets.AWS_ROLE_ECR_PUSH_ARN }} # zizmor: ignore[secrets-outside-env]
+
+  # ---------- 2. Backend and frontend, after one approval ----------
+  deploy:
+    needs: image
+    if: vars.CI_AWS_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    # The approval gate (a required reviewer, only main) AND the OIDC subject the two deploy roles trust
+    # (...:environment:production, terraform/app/iam.tf). Its secrets are readable only by this job.
+    environment: production
+    permissions:
+      contents: read # the checkout (the frontend's source)
+      id-token: write # the OIDC token for AWS
+    steps:
+      # ----- backend: start the build in the VPC, follow it, show its log -----
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_DEPLOY_ARN }} # may only start and watch the build (deploy.tf)
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: gha-deploy-${{ github.run_id }}
+          mask-aws-account-id: true
+
+      - name: backend - the deploy build inside the VPC
+        env:
+          PROJECT: ${{ vars.DEPLOY_PROJECT_NAME }} # helpdesk-deploy (environment variable of production)
+          SHA: ${{ github.sha }} # the build's only input
+        run: |
+          build_id=$(aws codebuild start-build --project-name "$PROJECT" \
+            --environment-variables-override "name=COMMIT_SHA,value=$SHA,type=PLAINTEXT" \
+            --query build.id --output text)
+          echo "CodeBuild build: $build_id"
+
+          # Every 15 s until the build is no longer running (the project's timeout is 20 minutes)
+          while true; do
+            status=$(aws codebuild batch-get-builds --ids "$build_id" --query 'builds[0].buildStatus' --output text)
+            [ "$status" != "IN_PROGRESS" ] && break
+            sleep 15
+          done
+
+          # The build's log, here in the job (the role may read only this log group)
+          group=$(aws codebuild batch-get-builds --ids "$build_id" --query 'builds[0].logs.groupName' --output text)
+          stream=$(aws codebuild batch-get-builds --ids "$build_id" --query 'builds[0].logs.streamName' --output text)
+          echo "::group::the build's log"
+          aws logs get-log-events --log-group-name "$group" --log-stream-name "$stream" --start-from-head \
+            --output json | jq -r '.events[].message'
+          echo "::endgroup::"
+
+          echo "### Backend: $status" >> "$GITHUB_STEP_SUMMARY"
+          [ "$status" = "SUCCEEDED" ] || { echo "::error::the deploy build ended with $status"; exit 1; }
+
+      # ----- frontend: build, upload, refresh the cache -----
+      # Only after the backend is out: the new UI always meets the new API.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: apps/frontend/.nvmrc
+          package-manager-cache: false
+
+      - name: frontend - build
+        working-directory: apps/frontend
+        run: |
+          npm ci
+          npm run build
+
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_FRONTEND_ARN }} # this bucket and this distribution only (iam.tf)
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: gha-frontend-${{ github.run_id }}
+          mask-aws-account-id: true
+
+      - name: frontend - upload and refresh CloudFront
+        working-directory: apps/frontend
+        env:
+          BUCKET: ${{ secrets.FRONTEND_BUCKET }} # a secret: its name has the account ID in it
+          DISTRIBUTION: ${{ vars.CLOUDFRONT_DISTRIBUTION_ID }}
+        run: |
+          # The hashed files (assets/index-3f2c1ab.js): a new content is a new name, so they may be cached for a year.
+          # No --delete here: a browser that still has the old index.html can still load the old files.
+          aws s3 sync dist/assets "s3://$BUCKET/assets" --cache-control "public, max-age=31536000, immutable"
+          # Everything else (index.html, favicon...): asked again every time (no-cache = check before using).
+          # --delete removes what left the build, except the assets (excluded, so untouched).
+          aws s3 sync dist "s3://$BUCKET" --exclude "assets/*" --delete --cache-control "no-cache"
+          # Drop what the edge locations have cached of the old version. One path pattern: one of the free 1000/month.
+          aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION" --paths "/*" \
+            --query Invalidation.Id --output text
+          echo "### Frontend: uploaded, cache refreshed" >> "$GITHUB_STEP_SUMMARY"
