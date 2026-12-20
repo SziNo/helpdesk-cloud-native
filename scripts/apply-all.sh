@@ -245,7 +245,7 @@ if [ "$(tfvar_raw "$PLATFORM/terraform.tfvars" enable_gitops)" = "true" ]; then
   info "Argo CD: $(tf platform output -raw argocd_port_forward)   (user admin, password: $(tf platform output -raw argocd_admin_password_command))"
 fi
 if [ "$with_app" = true ]; then
-  info "The app: $(tf app output -raw frontend_url)   (empty until the first deploy, phase F)"
+  info "The app: $(tf app output -raw frontend_url)   (empty until the first deploy: gh workflow run deploy.yml, README step 6)"
   info "Django admin password: aws secretsmanager get-secret-value --secret-id $(tf app output -raw app_secret_name) --query SecretString --output text | jq -r .DJANGO_SUPERUSER_PASSWORD"
 fi
 info "Next: ./scripts/smoke-test.sh, and at the end ./scripts/teardown.sh"

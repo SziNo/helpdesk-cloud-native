@@ -6,9 +6,9 @@ that never touch git, keyless CI/CD, logs and metrics. The cluster underneath co
 [eks-platform-template](https://github.com/SziNo/eks-platform-template); this repository adds the application and
 everything around it.
 
-> **Status:** phases A-G are done: the application, its CI, every AWS part, the manifests, the deploy and the
-> dashboard are written and checked offline. Next: the live test (H), which runs everything together for the first
-> time. See the [roadmap](#roadmap) and [Run it on AWS, step by step](#run-it-on-aws-step-by-step).
+> **Status:** built and tested live (phase H, 2026-12-20): the whole walkthrough below ran on AWS, from an empty
+> account to the app in the browser and back to an empty account. The two problems the live test found are fixed
+> (the notes, "Phase H"). See the [roadmap](#roadmap) and [Run it on AWS, step by step](#run-it-on-aws-step-by-step).
 
 | Part          | Stack                                                                                                      |
 | ------------- | ---------------------------------------------------------------------------------------------------------- |
@@ -70,15 +70,16 @@ Built **offline first** (phases B-G: code, checked by CI and local tools, no AWS
 - [x] **C. The project's AWS parts** (`terraform/app`): RDS, the frontend bucket, CloudFront with its function and
       the VPC origin to the internal Gateway, the secrets (never in the Terraform state), the deploy roles; the lifecycle scripts
       and the CI learn the new root
-- [ ] **D. Secrets in the cluster:** the External Secrets Operator with a Pod Identity role that may read only this
+- [x] **D. Secrets in the cluster:** the External Secrets Operator with a Pod Identity role that may read only this
       project's secrets
-- [x] **E. Manifests** (Kustomize): namespace, ConfigMap, ExternalSecret, migration Job, Deployment, Service,
-      HTTPRoute, PodDisruptionBudget, HPA; checked in CI without a cluster
+- [x] **E. Manifests** (Kustomize): the migration Job, the Deployment (two pods, never on one node), the Service,
+      the HTTPRoute, the PodDisruptionBudget; checked in CI without a cluster (no HPA: the backend runs a fixed two)
 - [x] **F. Deployment** from GitHub Actions: migrate, roll out, upload the frontend, invalidate the cache
 - [x] **G. Observability for the app:** a Grafana dashboard from its logs (requests, errors, latency)
-- [ ] **H. Live test:** build, push, deploy, use it in the browser, try to bypass CloudFront, read the logs, tear
-      down, read the bill
-- [ ] **I. Wrap-up:** the findings into the notes, this README final, the project listed in the template
+- [x] **H. Live test:** build, push, deploy, use it in the browser, try to bypass CloudFront, read the logs, tear
+      down; two fixes (the migration Job's ServiceAccount, the backend's pods on two nodes)
+- [x] **I. Wrap-up:** the findings into the notes, this README final, the platform's learning material left to the
+      template (one place to keep it up to date); the project is listed in the template's README with its next update
 
 ## Repository structure
 
@@ -94,8 +95,8 @@ scripts/               build, check, destroy, cost: from the template, extended 
 .github/workflows/     app-ci (the app's checks), terraform-pr / terraform-apply / ecr-push (the template's),
                        the deployment (F)
 docs/                  project-notes.md (this project, step by step), project-questions.md (its check
-                       questions with answers), app-history.md (MERN → Django),
-                       and the template's learning material (README.md: the learning path)
+                       questions with answers), app-history.md (MERN → Django); the platform's
+                       learning material is in the template (docs/README.md links it)
 ```
 
 ## Run it locally
@@ -150,8 +151,8 @@ npm run dev
 
 ## Run it on AWS, step by step
 
-> Written before the first live run (phase H): the live test confirms every step, and this section is corrected
-> where it is wrong. The platform part is the template's; its README has the longer version of steps 0-4 and 9:
+> Run end to end in the live test (phase H) and corrected where it was wrong: the times, the costs and the commands
+> are the measured ones. The platform part is the template's; its README has the longer version of steps 0-4 and 9:
 > [eks-platform-template, "Step by step"](https://github.com/SziNo/eks-platform-template#step-by-step-on-your-aws-account).
 
 ### 0. What you need
@@ -190,7 +191,7 @@ npm run dev
 On AWS no `.env` is used: the settings come from Terraform (a ConfigMap) and the secrets from Secrets Manager.
 
 **Cost** while it runs (eu-west-1, `./scripts/cost-estimate.sh --app-nodes 2` prints it line by line from your tfvars):
-**~0.42 USD/hour**, ~10 USD for a day forgotten (two spot apps nodes: the backend's two pods never share one). Always finish with step 8.
+**~0.41 USD/hour**, ~10 USD for a day forgotten (two spot apps nodes: the backend's two pods never share one). Always finish with step 8.
 
 ### 1. Log in
 
@@ -339,22 +340,84 @@ kubectl -n monitoring port-forward svc/kube-prometheus-stack-grafana 3000:80
 ### 8. Destroy everything
 
 ```bash
-./scripts/teardown.sh                      # type the project name once; ~45-55 minutes
+./scripts/teardown.sh                      # type the project name once; ~20-25 minutes (21 in the live test)
 ```
 
 The app root first (CloudFront, its VPC origin, RDS, the secrets, the roles), then the platform, the infrastructure
 and the state bucket. At the end it lists what could still cost money (it must be empty), the RDS instances and the
 CloudFront distributions included.
 
-### 9. Cost guardian (recommended, once)
+- **The VPC origin is slow to delete:** ~10 minutes of `Still destroying...`. Its status meanwhile is `Deploying`
+  (the deletion spreading to CloudFront's edge locations), not stuck:
+  `aws cloudfront list-vpc-origins --query "VpcOriginList.Items[].{id:Id,status:Status}" --output table`.
+- **"The tagging API still lists N resources"** right after a teardown is normal: it forgets deleted resources only
+  after a while. The real check is the list above it, which asks each service directly. To be sure:
+
+  ```bash
+  R=eu-west-1
+  aws ec2 describe-instances --region $R --filters Name=instance-state-name,Values=pending,running,stopping,stopped \
+    --query 'Reservations[].Instances[].InstanceId' --output text          # empty
+  aws ec2 describe-volumes --region $R --query 'Volumes[].VolumeId' --output text                   # empty
+  aws elbv2 describe-load-balancers --region $R --query 'LoadBalancers[].LoadBalancerName' --output text   # empty
+  aws rds describe-db-instances --region $R --query 'DBInstances[].DBInstanceIdentifier' --output text     # empty
+  aws cloudfront list-distributions --query 'DistributionList.Items[].Id' --output text             # None
+  ```
+
+### 9. Cost guardian (on while you build, off at the end)
 
 A budget, a daily anomaly check and an hourly "something is still running" mail, independent of the environment:
-`terraform/account/`, the same as the template's step 9.
+`terraform/account/`, the same as the template's step 9. Turn it on **before step 5**, and off **after step 8**
+once its test says the account is clean: on a learning account nothing stays behind, not even the guardian (it costs
+only cents, but zero is the rule).
 
 ```bash
 cp terraform/account/terraform.tfvars.example terraform/account/terraform.tfvars
-./scripts/cost-guardian.sh apply && ./scripts/cost-guardian.sh test
+./scripts/cost-guardian.sh apply && ./scripts/cost-guardian.sh test    # before step 5
+./scripts/cost-guardian.sh test      # after step 8: "nothing to report", clusters 0, billed_resources 0
+./scripts/cost-guardian.sh destroy   # then off
 ```
+
+The test also runs the weekly AI summary once: a Bedrock model (Claude Haiku 4.5, through the `eu.` inference
+profile) summarizes the region's costs in the mail. It worked in the live test; the model must be enabled for the
+account (Bedrock → Model access) first.
+
+### Optional: your own domain
+
+The app is at `https://<id>.cloudfront.net`. For an address like `https://helpdesk.example.com`, five pieces on AWS.
+Not built into this project (it costs money and needs a real domain to test), so here is the plan:
+
+1. **The domain and its hosted zone, by hand, outside Terraform:** Route 53 → Registered domains (a `.com` is about
+   15 USD a year), which also creates a hosted zone (0.50 USD a month). A domain bought elsewhere: create the hosted
+   zone and set its four name servers at the registrar. Made by hand because both must outlive every teardown; the
+   hosted zone is the one thing that keeps costing while nothing runs.
+2. **A certificate (ACM, free) in `us-east-1`:** CloudFront accepts certificates only from that region, so the app
+   root needs a second AWS provider, validated through a DNS record in the hosted zone:
+
+   ```hcl
+   provider "aws" {
+     alias  = "us_east_1"
+     region = "us-east-1" # CloudFront's certificates live here, whatever region the rest is in
+   }
+
+   resource "aws_acm_certificate" "site" {
+     count             = var.domain_name == null ? 0 : 1 # no domain: nothing changes
+     provider          = aws.us_east_1
+     domain_name       = var.domain_name
+     validation_method = "DNS"
+   }
+   # + aws_route53_record for its validation record, + aws_acm_certificate_validation (waits until it is issued)
+   ```
+
+3. **CloudFront:** `aliases = [var.domain_name]`, and a `viewer_certificate` with the certificate's ARN,
+   `ssl_support_method = "sni-only"`, `minimum_protocol_version = "TLSv1.2_2021"`.
+4. **Route 53:** an `A` and an `AAAA` alias record of the domain, pointing to the distribution.
+5. **Django, the one most easily forgotten:** `DJANGO_ALLOWED_HOSTS` and `DJANGO_CSRF_TRUSTED_ORIGINS` in the
+   ConfigMap of `terraform/app/namespace.tf` allow only the CloudFront address now. Add the domain to both,
+   otherwise every request gets `400 Bad Request` and the admin's login a CSRF error.
+
+With a `domain_name` variable that defaults to `null`, everything stays as it is until a domain is given; with one,
+the certificate, the records and the CloudFront settings are created and destroyed with the app root, and only the
+domain and its hosted zone stay.
 
 ## CI/CD
 
@@ -463,7 +526,8 @@ The application's history (MERN → Django, what changed and why): [docs/app-his
 [eks-platform-template](https://github.com/SziNo/eks-platform-template): VPC, EKS with access entries and Pod
 Identity, Karpenter (spot), the AWS Load Balancer Controller, Envoy Gateway, gp3 storage, metrics-server,
 Prometheus, Grafana, Loki, Alloy, keyless CI, a cost guardian, and the scripts of the whole life cycle. Its learning
-path is copied here: [docs/README.md](docs/README.md).
+material (the learning path, the guides, the notes and the check questions) stays there, in one place:
+[the template's docs/README.md](https://github.com/SziNo/eks-platform-template/blob/main/docs/README.md).
 
 ## How it was built
 

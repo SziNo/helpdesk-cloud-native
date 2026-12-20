@@ -5,7 +5,7 @@ open the answer. Where the first guess was wrong or half right, **"The trap"** s
 most useful to read again.
 
 The platform's questions (the cluster, Karpenter, the Gateway, Argo CD...) are in the template's
-[guides/questions/check-questions.md](guides/questions/check-questions.md). The reasons behind every answer are in
+[guides/questions/check-questions.md](https://github.com/SziNo/eks-platform-template/blob/main/docs/guides/questions/check-questions.md). The reasons behind every answer are in
 [project-notes.md](project-notes.md).
 
 ## Contents
@@ -60,7 +60,7 @@ for two checks that nothing runs. The rule: the workflow on `main` first, then m
 
 ## 2. Helm, Kustomize and Terraform
 
-Guide: [guides/infrastructure/12-helm-kustomize-terraform.md](guides/infrastructure/12-helm-kustomize-terraform.md)
+Guide (in the template): [guides/infrastructure/12-helm-kustomize-terraform.md](https://github.com/SziNo/eks-platform-template/blob/main/docs/guides/infrastructure/12-helm-kustomize-terraform.md)
 (it has seven more questions)
 
 **2.1** You change a template of `terraform/platform/charts/platform-gateway`. Why does `terraform plan` show the
@@ -909,5 +909,35 @@ Deployment grows.
 
 The spread counts only the pods of the same version (the same ReplicaSet). Without it, the old pods being replaced
 are counted too, and with `DoNotSchedule` they could block the new pod's placement until they are gone.
+
+</details>
+
+**20.8** At the end of the teardown: `WARNING: CloudFront distributions still there: None`. Was a distribution left?
+
+<details><summary>Answer</summary>
+
+No. `None` is what the AWS CLI prints as text when a query finds nothing (the list is absent when there is no
+distribution at all). The script took the word for a result; it treats `None` as empty now.
+
+</details>
+
+**20.9** After the teardown, the tagging API still listed 38 resources (instances, volumes, a NAT gateway). Are they
+running? How do you know for sure?
+
+<details><summary>Answer</summary>
+
+Almost certainly not: the tagging API forgets deleted resources only after a while. For sure: ask each service
+directly (`describe-instances` with the running states, `describe-volumes`, `describe-nat-gateways`,
+`describe-load-balancers`, RDS, CloudFront). In the live test every answer was empty.
+
+</details>
+
+**20.10** `common.sh` now refuses to be sourced in a terminal. Why `return 1` and not `exit 1`?
+
+<details><summary>Answer</summary>
+
+A sourced file runs in the shell that sources it: `exit` would close that very terminal, the thing the check is
+there to protect. `return` leaves only the sourced file. In a script `$-` has no `i`, so the scripts are not
+affected.
 
 </details>
