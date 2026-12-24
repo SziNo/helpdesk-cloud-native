@@ -30,6 +30,7 @@ The platform's questions (the cluster, Karpenter, the Gateway, Argo CD...) are i
 18. [Phase F: the deployment](#18-phase-f-the-deployment)
 19. [Phase G: the Grafana dashboard](#19-phase-g-the-grafana-dashboard)
 20. [Phase H: the live test](#20-phase-h-the-live-test)
+21. [After the project: lessons from the next one](#21-after-the-project-lessons-from-the-next-one)
 
 ---
 
@@ -939,5 +940,40 @@ directly (`describe-instances` with the running states, `describe-volumes`, `des
 A sourced file runs in the shell that sources it: `exit` would close that very terminal, the thing the check is
 there to protect. `return` leaves only the sourced file. In a script `$-` has no `i`, so the scripts are not
 affected.
+
+</details>
+
+## 21. After the project: lessons from the next one
+
+Notes: "After the project: lessons from the next one"
+
+**21.1** The `k8s-manifests` job ran `kubectl kustomize "$dir" | kubeconform ...` and was green for months. Why could
+it have been green with a broken kustomization, and what changed?
+
+<details><summary>Answer</summary>
+
+GitHub's default shell for `run:` is `bash -e` without `pipefail`, and a pipeline's exit code is the LAST command's.
+A failing kustomize printed nothing, kubeconform checked an empty input, found nothing wrong and exited 0. With
+`defaults.run.shell: bash` GitHub runs `bash -eo pipefail`, so the failing kustomize fails the step.
+
+**The trap:** "every pipe in the workflows should get pipefail then". Not blindly: in a line like
+`grep -E '^Plan:' plan.txt | sanitize`, a grep that finds nothing exits 1, and with pipefail the step would fail on
+a perfectly normal run. Pipefail goes where a failing first command is a real error, and only after checking what
+each command returns on an empty result.
+
+</details>
+
+**21.2** The backend's spread is by `kubernetes.io/hostname`, `maxSkew: 1`, `DoNotSchedule`. One apps node runs. Where
+do the two pods go?
+
+<details><summary>Answer</summary>
+
+Both onto that one node. The scheduler computes the skew only over the nodes that exist: with one node, that node is
+also the emptiest, so 2 - 2 = 0 and the rule is kept. No pod waits, so Karpenter has no reason to start a node.
+`minDomains: 2` counts the emptiest as 0 while fewer than 2 nodes exist: the second pod waits, and Karpenter adds a
+node. In the live test there were always two or more apps nodes, so the gap did not show.
+
+**The trap:** the phase H comment said "never two pods on the same node". `maxSkew: 1` means "even", not "one per
+node": 6 pods on 2 nodes are 3 + 3 (the next project's load test), and with one node it allows both pods on it.
 
 </details>
