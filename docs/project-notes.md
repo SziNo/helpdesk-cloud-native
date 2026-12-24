@@ -5310,3 +5310,58 @@ Until phase H this repository carried a copy of the template's `docs/` (the lear
 | problems found                                                                  | 2 (the migration Job's ServiceAccount, both pods on one spot node), fixed live |
 | `teardown.sh`                                                                   | 20 min 31 s; afterwards every service empty                                    |
 | small fixes after the run                                                       | 4 scripts, the README's times, costs and teardown checks                       |
+
+## After the project: lessons from the next one
+
+The next project on the template, [feedback-insights-cloud-native](https://github.com/SziNo/feedback-insights-cloud-native),
+found two things that are true here too. Both came back to the template in its own pull request; this one brings
+what applies to this repository. Nothing here needed a new live run.
+
+### What was done, and why
+
+| What                                                     | Why                                                                                                                        | Rejected                                                                                                                      |
+| -------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `defaults.run.shell: bash` on the `k8s-manifests` job    | GitHub's default shell has no pipefail: a failing `kubectl kustomize` gave kubeconform an empty input, and the step passed | pipefail on every workflow: some steps pipe a `grep` that may find nothing (exit 1) on a normal run; those need a check first |
+| the backend's spread comment corrected                   | "never two pods on the same node" is not what `maxSkew: 1` does: it keeps the counts even, over the nodes that exist       | leaving it: a wrong comment teaches the wrong thing, and the next reader would trust it                                       |
+| `minDomains: 2` written down as an open point, not added | it closes the single-node gap, but its whole point (Karpenter starting a second node) can only be seen live                | adding it untested to a project already closed after its live test                                                            |
+| an MIT `LICENSE`                                         | a public portfolio repository without a license is "all rights reserved" by default                                        | no license                                                                                                                    |
+
+**How it was found:** in the next project's load test the HPA ran 6 pods on 2 nodes, 3 + 3. That is correct for
+`maxSkew: 1`, and it contradicted the comment copied from here. Thinking it through from the scheduler's side showed
+the other edge: with a single apps node the skew is 0 with both pods on it.
+
+### The code, with its comments
+
+`.github/workflows/app-ci.yml` (the `k8s-manifests` job)
+
+```yaml
+  k8s-manifests:
+    name: k8s-manifests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    # `shell: bash` runs every step with -o pipefail: in `kubectl kustomize ... | kubeconform` a failing kustomize
+    # then fails the step. GitHub's default shell (bash -e, no pipefail) takes the LAST command's result: kubeconform
+    # got an empty input and passed (found in the next project, feedback-insights-cloud-native, with a file missing
+    # from git).
+    defaults:
+      run:
+        shell: bash
+```
+
+`k8s/apps/helpdesk/deployment.yaml` (the comment of the spread by node)
+
+```yaml
+        # Spread evenly over the nodes (phase H): with maxSkew 1 the two pods go to two nodes when two apps nodes
+        # exist, so a spot interruption takes at most one. If the other nodes have no room, the second pod waits and
+        # Karpenter starts a node rather than stacking them. The limit (found after the project): the scheduler counts
+        # only nodes that exist, so with a SINGLE apps node both pods may still land on it. `minDomains: 2` would close
+        # that; not added without a live run (README, "Open points"). In the live test there were always 2+ apps nodes.
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+```
+
+**Results:** the CI is green with the stricter shell; the README's roadmap line, its open points and the license
+section are updated; questions 21.1 and 21.2.

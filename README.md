@@ -72,7 +72,7 @@ Built **offline first** (phases B-G: code, checked by CI and local tools, no AWS
       and the CI learn the new root
 - [x] **D. Secrets in the cluster:** the External Secrets Operator with a Pod Identity role that may read only this
       project's secrets
-- [x] **E. Manifests** (Kustomize): the migration Job, the Deployment (two pods, never on one node), the Service,
+- [x] **E. Manifests** (Kustomize): the migration Job, the Deployment (two pods, spread over the nodes), the Service,
       the HTTPRoute, the PodDisruptionBudget; checked in CI without a cluster (no HPA: the backend runs a fixed two)
 - [x] **F. Deployment** from GitHub Actions: migrate, roll out, upload the frontend, invalidate the cache
 - [x] **G. Observability for the app:** a Grafana dashboard from its logs (requests, errors, latency)
@@ -520,6 +520,10 @@ The application's history (MERN → Django, what changed and why): [docs/app-his
   which the default `TRUSTED_PROXY_CIDRS` already trusts, and the NLB can be reached only through
   CloudFront: to be checked in the live phase (H).
 - **Staff in the app.** Staff answer in the Django admin; there is no staff view in the React app.
+- **Two pods on one node, with a single apps node.** The backend's spread by node (`maxSkew: 1`) counts only the
+  nodes that exist: with one apps node both pods may land on it. `minDomains: 2` would make the second pod wait for
+  a second node, which Karpenter starts. Not added without a live run to see it; the live test always had two or more
+  apps nodes (Prometheus and Loki need one of their own).
 
 ## The platform underneath
 
@@ -534,3 +538,7 @@ material (the learning path, the guides, the notes and the check questions) stay
 Step by step, together with Claude (Anthropic's AI assistant) in a chat, deliberately **not** with Claude Code: no
 agent wrote the repository for me. Every piece was planned and discussed first; then I put it in place, ran it and
 checked it, one part at a time. The goal is to understand every line, not only to have it.
+
+## License
+
+[MIT](LICENSE)

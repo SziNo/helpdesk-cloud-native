@@ -30,8 +30,11 @@ spec:
       nodeSelector:
         node-role: apps
       topologySpreadConstraints:
-        # Never two pods on the same node (phase H): a spot interruption takes one node, so at most one pod. If the
-        # apps nodes have no room for the second pod, Karpenter starts a new node rather than stacking them.
+        # Spread evenly over the nodes (phase H): with maxSkew 1 the two pods go to two nodes when two apps nodes
+        # exist, so a spot interruption takes at most one. If the other nodes have no room, the second pod waits and
+        # Karpenter starts a node rather than stacking them. The limit (found after the project): the scheduler counts
+        # only nodes that exist, so with a SINGLE apps node both pods may still land on it. `minDomains: 2` would close
+        # that; not added without a live run (README, "Open points"). In the live test there were always 2+ apps nodes.
         # Both pods on one node lost the backend for a few seconds in the live test: Karpenter evicted the first pod
         # by the PDB, but the 2-minute spot warning ran out before the new pod was ready, and the second one was
         # terminated by force (a forced termination does not wait for the PDB).

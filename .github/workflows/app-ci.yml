@@ -122,6 +122,13 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+    # `shell: bash` runs every step with -o pipefail: in `kubectl kustomize ... | kubeconform` a failing kustomize
+    # then fails the step. GitHub's default shell (bash -e, no pipefail) takes the LAST command's result: kubeconform
+    # got an empty input and passed (found in the next project, feedback-insights-cloud-native, with a file missing
+    # from git).
+    defaults:
+      run:
+        shell: bash
     env:
       # kubeconform: a single binary, downloaded at a pinned version and checked against its SHA-256 (not tracked
       # by Dependabot: updated by hand, both values together).
