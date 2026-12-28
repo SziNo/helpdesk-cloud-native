@@ -22,7 +22,7 @@ dev = [
     "pytest-django==4.14.0",
     # Runs the tests in a new random order every time: proves they do not depend on order
     "pytest-randomly==5.1.0",
-    "ruff==0.17.7",
+    "ruff==0.17.8",
 ]
 
 # This is an application, not a library: uv only manages the virtual environment
