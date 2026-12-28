@@ -53,7 +53,7 @@ jobs:
       id-token: write # the OIDC token for AWS
     steps:
       # ----- backend: start the build in the VPC, follow it, show its log -----
-      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_DEPLOY_ARN }} # may only start and watch the build (deploy.tf)
           aws-region: ${{ vars.AWS_REGION }}
@@ -105,7 +105,7 @@ jobs:
           npm ci
           npm run build
 
-      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_FRONTEND_ARN }} # this bucket and this distribution only (iam.tf)
           aws-region: ${{ vars.AWS_REGION }}
