@@ -5365,3 +5365,10 @@ the other edge: with a single apps node the skew is 0 with both pods on it.
 
 **Results:** the CI is green with the stricter shell; the README's roadmap line, its open points and the license
 section are updated; questions 21.1 and 21.2.
+
+## Frozen (2026-12-31)
+
+The project is finished as it was tested live. The template kept improving after it (with Dishpatch, the AIOps
+platform's project: outside outages, an internal Gateway's smoke test, `ui.sh urls`, the deploy bot's guide, and
+more); those changes are not merged here, because a merge is only honest with a new live test after it. The README's
+"Frozen" note says so and how to bring it up to date. Nothing else changed.
