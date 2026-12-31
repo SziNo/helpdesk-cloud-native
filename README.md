@@ -10,6 +10,14 @@ everything around it.
 > account to the app in the browser and back to an empty account. The two problems the live test found are fixed
 > (the notes, "Phase H"). See the [roadmap](#roadmap) and [Run it on AWS, step by step](#run-it-on-aws-step-by-step).
 
+> **Frozen (2026-12-31):** this project is finished as it was tested live on 2026-12-20, on
+> [eks-platform-template](https://github.com/SziNo/eks-platform-template) as it was then. The template has been
+> improved since (a retry on outside outages, a pod-based smoke test of an internal Gateway, `ui.sh urls`, the
+> leftover check of caches and CloudFront, and more: its `docs/notes.md`); those changes are **not merged here**, on
+> purpose: a merge without a new live test would claim more than was checked. To bring it up to date: add the
+> template as `upstream`, `git log --oneline HEAD..upstream/main` shows what is new, merge it in a pull request, then
+> build and test it live again with the walkthrough below.
+
 | Part          | Stack                                                                                                      |
 | ------------- | ---------------------------------------------------------------------------------------------------------- |
 | Backend       | Python 3.14, Django 5.2 LTS, Django REST Framework, simplejwt, gunicorn ([README](apps/backend/README.md)) |
