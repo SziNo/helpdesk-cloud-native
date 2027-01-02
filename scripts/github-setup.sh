@@ -25,7 +25,7 @@ REQUIRED_CHECKS=(terraform-checks helm-charts workflow-lint terraform-plan app-b
 require_tools gh jq git
 require_gh
 
-REPO="${1:-$(gh repo view --json nameWithOwner --jq .nameWithOwner)}"
+REPO="${1:-$(gh_repo)}"
 [ "$(gh api "repos/$REPO" --jq .permissions.admin)" = "true" ] || fail "you need admin rights on $REPO"
 echo "Repository: $REPO"
 
@@ -49,6 +49,13 @@ if ! gh api -X PUT "repos/$REPO/actions/permissions/fork-pr-contributor-approval
   warn "could not set it through the API. In the browser: Settings -> Actions -> General ->"
   warn "Approval for running fork pull request workflows -> Require approval for all external contributors"
 fi
+
+log "Merging: squash only, auto-merge allowed, the branch deleted after the merge"
+# Auto-merge: a pull request merges itself once the required checks are green (a GitOps project's deploy bot opens
+# its tag bump with auto-merge on). The ruleset still decides WHEN: auto-merge only waits for it, it skips no check.
+gh api -X PATCH "repos/$REPO" --silent \
+  -F allow_squash_merge=true -F allow_merge_commit=false -F allow_rebase_merge=false \
+  -F allow_auto_merge=true -F delete_branch_on_merge=true
 
 # ---------- 3. Ruleset on the default branch ----------
 log "Ruleset '$RULESET_NAME': no deletion, no force push, pull request + required checks, branch up to date"
@@ -117,7 +124,7 @@ tfvars="$TF_DIR/infra/terraform.tfvars"
 if [ -f "$tfvars" ]; then
   region=$(tfvar "$tfvars" region)
   project=$(tfvar "$tfvars" project_name)
-  [ -n "$region" ] && [ -n "$project" ] || fail "region or project_name not found in $tfvars"
+  if [ -z "$region" ] || [ -z "$project" ]; then fail "region or project_name not found in $tfvars"; fi
   gh variable set AWS_REGION --repo "$REPO" --body "$region"
   gh variable set PROJECT_NAME --repo "$REPO" --body "$project"
 else
@@ -130,6 +137,8 @@ echo "Security:"
 gh api "repos/$REPO" --jq '.security_and_analysis | {secret_scanning: .secret_scanning.status, push_protection: .secret_scanning_push_protection.status}'
 echo "Actions token:"
 gh api "repos/$REPO/actions/permissions/workflow"
+echo "Merging:"
+gh api "repos/$REPO" --jq '{allow_squash_merge, allow_merge_commit, allow_rebase_merge, allow_auto_merge, delete_branch_on_merge}'
 echo "Ruleset rules:"
 gh api "repos/$REPO/rulesets" | jq -r --arg name "$RULESET_NAME" '.[] | select(.name == $name) | .id' \
   | xargs -I{} gh api "repos/$REPO/rulesets/{}" --jq '[.rules[].type]'

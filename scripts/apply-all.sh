@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # ==========================================================================================
 # Build the whole environment: bootstrap -> infra -> (GitHub CI) -> platform -> app.
-# app (terraform/app: the project's own AWS parts) only if terraform/app/terraform.tfvars exists: without it the
-# script builds the platform alone, like the template's.
+# app (terraform/app: a project's own AWS parts, e.g. a database, a CDN, secrets) only if
+# terraform/app/terraform.tfvars exists. The template has no app root: it builds the platform alone.
 # Every root: plan to a file, you see it, you approve it, exactly that plan is applied (no auto-approve).
 # Safe to run again: Terraform does not create what already exists, so after a failure just start it again.
 # Needs: terraform, aws (logged in), kubectl, helm, jq, curl, git; gh only for the CI step.
@@ -66,7 +66,7 @@ info "public IP $my_ip/32 is allowed"
 oidc_prefix=$(tfvar "$INFRA/terraform.tfvars" github_oidc_subject_prefix)
 [ -n "$oidc_prefix" ] || fail "github_oidc_subject_prefix is missing from terraform/infra/terraform.tfvars"
 if command -v gh > /dev/null && gh auth status > /dev/null 2>&1; then
-  repo=$(gh repo view --json nameWithOwner --jq .nameWithOwner)
+  repo=$(gh_repo)
   oidc_sub=$(gh api "repos/$repo/actions/oidc/customization/sub")
   if [ "$(jq -r .use_default <<< "$oidc_sub")" != "true" ]; then
     warn "$repo uses a custom OIDC sub template: check github_oidc_subject_prefix by hand"
@@ -133,7 +133,12 @@ fi
 check_ci_tfvars_copy
 
 log "Cost (scripts/cost-estimate.sh: from the switches in the tfvars, prices of live test 2)"
-"$SCRIPT_DIR/cost-estimate.sh"
+# With an app root: one more Karpenter node for the app's pods (a guess: change --app-nodes to your app's size)
+if [ "$with_app" = true ]; then
+  "$SCRIPT_DIR/cost-estimate.sh" --app-nodes 1
+else
+  "$SCRIPT_DIR/cost-estimate.sh"
+fi
 if cost_guardian_installed; then
   info "cost guardian: installed (it mails you if the environment is left running)"
 else
@@ -214,6 +219,19 @@ if [ "$with_app" = true ]; then
   info "the app root takes 20-30 minutes: RDS ~10, the CloudFront distribution and its VPC origin 10-15"
   tf_apply app
   info "elapsed: $(elapsed)"
+
+  # External Secrets waits longer after every failure (128 s, 256 s, ...). A secret that got its value only now
+  # (e.g. after a failed first apply of this root) would be read again many minutes later, and the deploy's migration
+  # Job would wait for it. Ask every ExternalSecret to read again now.
+  if kubectl get crd externalsecrets.external-secrets.io > /dev/null 2>&1; then
+    log "External Secrets: every ExternalSecret reads its secret again now (force-sync)"
+    kubectl get externalsecrets --all-namespaces -o jsonpath='{range .items[*]}{.metadata.namespace} {.metadata.name}{"\n"}{end}' |
+      while read -r es_ns es_name; do
+        [ -n "$es_name" ] || continue
+        kubectl -n "$es_ns" annotate externalsecret "$es_name" force-sync="$(date +%s)" --overwrite > /dev/null
+        info "$es_ns/$es_name"
+      done
+  fi
 
   # The deploy workflow needs this root's outputs (its roles, the bucket, the distribution, the CodeBuild project):
   # github-ci-secrets.sh copies them to the production environment. Step 3 ran before this root existed.

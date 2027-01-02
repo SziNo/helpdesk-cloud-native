@@ -7,6 +7,11 @@
 # cost / quantity for each usage type. Spot: what was paid that day (it moves a little every hour).
 # The database (terraform/app/, if its tfvars exist): AWS list prices, not yet measured on a bill.
 # Not counted: your apps' traffic, data to the internet, CloudWatch logs (the control plane logs fit in the free tier).
+# A load test adds traffic between the zones (DataTransfer-Regional-Bytes): 0.09 USD in the third project's live test.
+#
+# Checked against the third project's bill (Cost Explorer, 2026-12-27, eu-west-1 + global): 1.33 USD for a cluster
+# that lived 2.2 hours with one app node and a load test: 0.40 an hour without the images (estimate: 0.41), plus
+# 0.44 for 9.2 GB of images through the NAT (the load test's extra nodes pulled them too).
 #
 # Usage:  ./scripts/cost-estimate.sh                  the platform as the tfvars describe it
 #         ./scripts/cost-estimate.sh --app-nodes 2    plus 2 Karpenter nodes for the project's own apps
@@ -34,10 +39,10 @@ PRICE_GP3_GB_MONTH=0.088    # EBS:VolumeUsage.gp3
 PRICE_SPOT_NODE_HOUR=0.034  # SpotUsage: c5.large 0.040, t8i.medium 0.028 (what Karpenter picked)
 NODE_DISK_GB=24             # Bottlerocket: ~4 GB OS + 20 GB data volume per node
 HOURS_PER_MONTH=730
-PRICE_DB_MICRO_HOUR=0.018  # list price: RDS PostgreSQL db.t4g.micro, Single-AZ
+PRICE_DB_MICRO_HOUR=0.018   # list price: RDS PostgreSQL db.t4g.micro, Single-AZ
 PRICE_DB_GP3_GB_MONTH=0.127 # list price: RDS gp3 storage (backups up to the database's size are free)
 PRICE_SECRET_MONTH=0.40     # list price: one Secrets Manager secret (2: the database password, the app's secrets)
-BUILD_NAT_GB="4-9"          # images pulled through the NAT per build (live test 2: 9.1 GB, with node replacements)
+BUILD_NAT_GB="4-9"          # images through the NAT per build (live test 2: 9.1 GB; the third project: 9.2 GB with a load test)
 
 INFRA_VARS="$TF_DIR/infra/terraform.tfvars"
 PLATFORM_VARS="$TF_DIR/platform/terraform.tfvars"
@@ -56,7 +61,7 @@ karpenter=$(tfvar_raw "$PLATFORM_VARS" enable_karpenter)
 observability=$(tfvar_raw "$PLATFORM_VARS" enable_observability)
 gitops=$(tfvar_raw "$PLATFORM_VARS" enable_gitops)
 prometheus_gi=$(tfvar_raw "$PLATFORM_VARS" prometheus_volume_gi)
-# gateway.scheme: an internal NLB gets no public IPv4 (the same check as apply-all.sh's)
+# gateway.scheme: an internal NLB gets no public IPv4 (a project that reaches it through CloudFront's VPC origin)
 gateway_internal=false
 grep -Eq '^[[:space:]]*scheme[[:space:]]*=[[:space:]]*"internal"' "$PLATFORM_VARS" && gateway_internal=true
 loki_gi=$(tfvar_raw "$PLATFORM_VARS" loki_volume_gi)

@@ -1764,7 +1764,7 @@ same, and the template's platform root is applied from the laptop for this reaso
 | Open the endpoint (`0.0.0.0/0`)       | every request still needs IAM, but the Kubernetes API is on the internet: every future API server bug is reachable                                                                                    |
 | The runner's IP per job               | an endpoint update takes minutes, twice per deploy; a failed job leaves the IP in; the role would need `eks:UpdateClusterConfig`                                                                      |
 | A self-hosted runner in the VPC       | a public repository: a pull request from a fork could run its own workflow on it                                                                                                                      |
-| GitOps (Argo CD)                      | works without any of this, but it is the next project's subject                                                                                                                                       |
+| GitOps (Argo CD)                      | works without any of this, but it is the next project's subject (the full comparison: "CodeBuild or GitOps", near the end)                                                                            |
 
 So C5 has two parts: **C5a** (here) the roles that need no cluster access; **C5b** the CodeBuild project, its role
 and its access to the `helpdesk` namespace. The frontend needs no cluster at all: its job uploads to S3 from GitHub
@@ -5372,3 +5372,152 @@ The project is finished as it was tested live. The template kept improving after
 platform's project: outside outages, an internal Gateway's smoke test, `ui.sh urls`, the deploy bot's guide, and
 more); those changes are not merged here, because a merge is only honest with a new live test after it. The README's
 "Frozen" note says so and how to bring it up to date. Nothing else changed.
+
+## Brought up to the template (2027-01-02)
+
+The platform's files came from the template as it was at `c78e75a`. Since then the template learned from the later
+projects (16 commits); this step brings those changes here, **without a live test**. The state that was tested live
+(2026-12-20) is the commit `2b836d5`; the README names both versions until the next live test.
+
+### How, and why not `git merge`
+
+The repository was made with GitHub's "Use this template": its first commit has the template's files, but not its
+history. The two repositories share no commit, so `git merge upstream/main` refuses ("unrelated histories"; the
+"Frozen" note of 2026-12-31 was wrong about that). The first commit is identical to the template's `c78e75a`, so a
+three-way merge with that commit as the common ancestor works, and that is what was done here.
+
+The next update takes only what is new in the template since `844c1a9`, as a patch:
+
+```bash
+git remote add upstream https://github.com/SziNo/eks-platform-template.git   # once
+git remote set-url --push upstream DISABLED                                  # never push to the template
+git fetch upstream && git switch -c template-update
+git diff 844c1a9 upstream/main -- . ':!docs' ':!README.md' | git apply -3    # -3: a conflict gets the usual markers
+git rev-parse --short upstream/main                                          # write it here: the next starting point
+```
+
+`docs/` and `README.md` are left out: the template's learning material stays in the template. Read the result of
+`teardown.sh` by eye every time: see the next section.
+
+### A conflict git did not see: two app destroys in `teardown.sh`
+
+The template's teardown learned about an app root from this project, but put it in another place: **after** the
+project namespaces are deleted (its step 2b), because in a GitOps project the namespace belongs to Argo CD. Here the
+app goes **first** (step 1b): its namespace is Terraform's own (`terraform/app/namespace.tf`). The two blocks stand in
+different places of the file, so git merged both without a conflict: the app would have been destroyed in 1b, then
+looked for again in 2b, and the last report would have asked everything twice. The file was made again from the
+template's, with only 1b in it: the order that was tested live. Checked by running the script with fake `aws`,
+`terraform` and `kubectl` commands that only write down what they were asked: app, namespaces, platform, infra,
+bootstrap, each destroyed once; and with no cluster but an app state left, it stops before anything else.
+
+**The lesson:** "no conflict" means that the two sides changed different lines, not that the result makes sense.
+
+### What changed
+
+| Part                    | Change                                                                                                                                                                                      |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `apply-all.sh`          | a failed apply caused by an outside server can be tried again; every ExternalSecret reads its secret again after the app root                                                               |
+| the platform root       | Karpenter and observability wait for the LB controller (its webhook refused Services before it was ready)                                                                                   |
+| `pod-identity-role`     | waits 20 seconds after a new association, so the first pod already gets its AWS credentials (here: External Secrets)                                                                        |
+| Karpenter               | `excluded_instance_sizes` can be set (optional; the default is what it was)                                                                                                                 |
+| Grafana                 | dashboards are read from every namespace; this project's stays in `monitoring`, made by Terraform                                                                                           |
+| `smoke-test.sh`         | the template's own way of calling an internal Gateway from a pod, with a timeout (this project's was the first version)                                                                     |
+| `teardown.sh`           | removes the network interfaces the VPC CNI leaves and EKS's own security group, which blocked the VPC's delete                                                                              |
+| `leftovers.sh`, `ui.sh` | new: what is left in AWS, asked service by service; Grafana and the addresses                                                                                                               |
+| the CI                  | `external-charts` renders every outside chart with our values (not a required check); the template's `helm-charts` checks `k8s/` too, `k8s-manifests` stays because the ruleset requires it |
+| `deployment.yaml`       | `minDomains: 2`: the two backend pods on two nodes, even when only one apps node exists                                                                                                     |
+| `deploy.yml`            | `configure-aws-credentials` 6.3.3, the same version as in the template's workflows                                                                                                          |
+| the frontend            | `minimatch` 11.0.31 (a moderate Dependabot alert; a development dependency)                                                                                                                 |
+| Argo CD's files         | updated with the rest, but not used: `enable_gitops = false`                                                                                                                                |
+
+Kept as this project's own in the shared scripts: the app root's checks before the build (the same OIDC subject, an
+internal Gateway, `kubectl`'s version, the dashboard's switch), its outputs in the summary, its prices in
+`cost-estimate.sh`, the deploy's secrets and variables in `github-ci-secrets.sh`, its required checks in
+`github-setup.sh`, and the teardown's order.
+
+### Going back to the tested version
+
+The tested version is the commit `2b836d5`. Nothing is lost: it stays in `main`'s history.
+
+- **Only to build it:** `git switch -c tested 2b836d5`, then the README's walkthrough from that branch. The deploy
+  still takes `main` (only `main` may use the `production` environment): the one difference there is `minDomains: 2`.
+- **To take the update back on `main`:** the update is one squashed commit, so one revert, in a pull request:
+
+```bash
+git switch main && git pull --ff-only && git switch -c back-to-tested
+git log --oneline -5                  # find the update: "Platform brought up to eks-platform-template 844c1a9"
+git revert <its hash>
+```
+
+### What the next live test must show
+
+1. `apply-all.sh` from an empty account, with no step by hand between the roots.
+2. `smoke-test.sh` passes with the internal Gateway ("called from a pod").
+3. The first deploy: the migration Job, then two backend pods on **two** nodes (`kubectl -n helpdesk get pods -o wide`).
+4. The second pod of a cluster with one apps node waits, and Karpenter starts a node for it (`minDomains`).
+5. The app itself: the README's step 7, the dashboard included.
+6. `teardown.sh` runs to the end with no delete by hand, the app once and first (1b), and `leftovers.sh` says none
+   everywhere (the account's GitHub OIDC provider may stay).
+
+After it: the README's table of two versions becomes one line, with the new date and hash.
+
+## CodeBuild or GitOps: the full comparison (2027-01-02)
+
+Phase C5a chose CodeBuild with one line about GitOps ("the next project's subject"). That says when GitOps came, not
+why this project does not use it. Now that three projects run with Argo CD, the comparison can be made from experience.
+
+### The same problem, two directions
+
+The EKS API accepts only my IP address, and GitHub's machines have a new address for every job.
+
+```text
+  push (here):    GitHub Actions ──"start a build"──► CodeBuild, inside the VPC ──kubectl apply──► the cluster
+  pull (GitOps):  GitHub Actions ──a commit──► git ◄──reads every few minutes── Argo CD, inside the cluster
+```
+
+In both, what touches the cluster is already **inside** the network, and the API stays closed. The difference is who
+starts it: somebody from outside (push), or a program inside that keeps looking (pull).
+
+### Side by side
+
+| Question                            | CodeBuild in the VPC (this project)                                                             | Argo CD (the three later projects)                                                |
+| ----------------------------------- | ----------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| Who has rights on the cluster       | the build's role: one namespace, no Secrets; only while a build runs                            | nobody outside; Argo CD's own ServiceAccount, limited by an AppProject            |
+| What GitHub may do in AWS           | start this build, read its log                                                                  | push an image (or nothing, with GHCR)                                             |
+| What runs there now                 | what the last successful deploy put there                                                       | what is in git, compared all the time                                             |
+| A change by hand (`kubectl edit`)   | stays until the next deploy                                                                     | put back at once (`selfHeal`)                                                     |
+| A rollback                          | deploy an older commit again                                                                    | `git revert` of the bot's commit (3 minutes 22 seconds in Timeledger's live test) |
+| The order (migration, then the app) | the build's script, top to bottom, easy to read                                                 | sync waves and hooks: annotations, one more thing to learn                        |
+| Backend and frontend together       | one job, one approval, in order                                                                 | two separate paths: Argo CD for the backend, a workflow for the frontend          |
+| The approval                        | GitHub's `production` environment, before the deploy                                            | the pull request that changes the tag                                             |
+| What it costs                       | a few cents per build, nothing in between                                                       | Argo CD's pods run all the time, on the apps nodes                                |
+| What must be built for it           | the project, two roles, a security group, an access entry, a Role (`deploy.tf`, `namespace.tf`) | Argo CD itself (the template has it) and the deploy bot, a GitHub App             |
+| Many apps or clusters               | one project and one role each                                                                   | one more folder in git                                                            |
+
+### Why this project stays with CodeBuild
+
+1. **It shows the other model.** Three projects already use GitOps. A fourth would show nothing new, and push is
+   common at work.
+2. **It is done safely.** The usual push deploy gives a GitHub runner rights on a cluster that is open to the
+   internet. Here neither is true.
+3. **It was tested live.** Replacing a deploy that works with one that was never run here needs a better reason than
+   "the others do it so".
+
+**What would change the answer:** a second application, a second cluster, people who change the cluster by hand, or a
+team that already runs Argo CD. For a new project GitOps would be my first choice.
+
+### The alternatives that were not in C5a's table
+
+| Option                                                                      | Why (not)                                                                                                                                                                                     |
+| --------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Open the endpoint only to GitHub's address ranges                           | GitHub publishes them, but they are thousands, they change, and every GitHub user's jobs run there: it looks like a filter and is nearly open. The endpoint's own list takes only a few dozen |
+| A runner that lives for one job, in the cluster (Actions Runner Controller) | no runner left behind between jobs, but in a public repository the main risk stays: a stranger's pull request must never reach it. Worth a look in a private repository                       |
+| GitHub's own runners with a private network                                 | **not checked:** GitHub offers this on paid organization plans, as far as I know into an Azure network, not an AWS one. Look it up before repeating it                                        |
+
+### What is not perfect in the push deploy
+
+The limit written down in C5b is still true: whoever holds the GitHub deploy role can start the build with other steps
+than the ones in `codebuild/deploy.yml` (`StartBuild` accepts a replacement buildspec). Only an approved job on `main`
+gets that role, and the build itself may touch one namespace only, so the damage has a border. C5b says that IAM
+cannot forbid it; AWS may have added conditions for it since. **Open point:** read CodeBuild's list of IAM condition
+keys before the next live test, and if there is one for the buildspec, deny the replacement in `github_deploy`.

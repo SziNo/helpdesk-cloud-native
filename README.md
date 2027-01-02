@@ -10,13 +10,18 @@ everything around it.
 > account to the app in the browser and back to an empty account. The two problems the live test found are fixed
 > (the notes, "Phase H"). See the [roadmap](#roadmap) and [Run it on AWS, step by step](#run-it-on-aws-step-by-step).
 
-> **Frozen (2026-12-31):** this project is finished as it was tested live on 2026-12-20, on
-> [eks-platform-template](https://github.com/SziNo/eks-platform-template) as it was then. The template has been
-> improved since (a retry on outside outages, a pod-based smoke test of an internal Gateway, `ui.sh urls`, the
-> leftover check of caches and CloudFront, and more: its `docs/notes.md`); those changes are **not merged here**, on
-> purpose: a merge without a new live test would claim more than was checked. To bring it up to date: add the
-> template as `upstream`, `git log --oneline HEAD..upstream/main` shows what is new, merge it in a pull request, then
-> build and test it live again with the walkthrough below.
+> **Two versions, until the next live test (2027-01-02):**
+>
+> | Version                                                                                                   | State                                  | What it is                                                                                                                                     |
+> | --------------------------------------------------------------------------------------------------------- | -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+> | [`2b836d5`](https://github.com/SziNo/helpdesk-cloud-native/tree/2b836d55e460e4cc56b8d0e8cf818a8b3b9fa344) | **tested live (2026-12-20), it works** | built, used and torn down on AWS with the walkthrough below (after it only documents, comments, the CI's shell and small script fixes changed) |
+> | `main`                                                                                                    | **updated, not yet tested live**       | the same application on the platform of [eks-platform-template](https://github.com/SziNo/eks-platform-template) `844c1a9`                      |
+>
+> `main` adds: a retry on outside outages, the order of the platform's charts, a teardown that removes what EKS leaves
+> behind, `leftovers.sh`, `ui.sh`, and the two backend pods always on two nodes. It was checked offline and by the CI
+> only. To build the tested version instead: `git switch -c tested 2b836d5` before step 3. To take the update back on
+> `main`: [docs/project-notes.md](docs/project-notes.md), "Brought up to the template", which also says what the next
+> live test must show.
 
 | Part          | Stack                                                                                                      |
 | ------------- | ---------------------------------------------------------------------------------------------------------- |
@@ -56,14 +61,48 @@ The frontend calls relative `/api/...` paths: one domain, no CORS, no API URL in
 
 Every step with its reasons and the rejected alternatives: [docs/project-notes.md](docs/project-notes.md).
 
-| Question                | Chosen                                                 | Instead of                                        |
-| ----------------------- | ------------------------------------------------------ | ------------------------------------------------- |
-| Deployment              | push: GitHub Actions → CodeBuild in the VPC (phase C5) | GitOps (Argo CD): the next project shows that one |
-| Database                | Amazon RDS for PostgreSQL 18                           | PostgreSQL in the cluster (a StatefulSet)         |
-| Secrets in the cluster  | External Secrets Operator, from AWS Secrets Manager    | a Kubernetes Secret written by Terraform          |
-| Only through CloudFront | a CloudFront VPC origin to an internal NLB (phase C3b) | a public NLB + a secret header from CloudFront    |
-| Manifests               | Kustomize (built into `kubectl`)                       | a Helm chart                                      |
-| Frontend                | S3 + CloudFront                                        | an nginx pod in the cluster                       |
+| Question                | Chosen                                                 | Instead of                                                      |
+| ----------------------- | ------------------------------------------------------ | --------------------------------------------------------------- |
+| Deployment              | push: GitHub Actions → CodeBuild in the VPC (phase C5) | GitOps (Argo CD): [why not here](#why-codebuild-and-not-gitops) |
+| Database                | Amazon RDS for PostgreSQL 18                           | PostgreSQL in the cluster (a StatefulSet)                       |
+| Secrets in the cluster  | External Secrets Operator, from AWS Secrets Manager    | a Kubernetes Secret written by Terraform                        |
+| Only through CloudFront | a CloudFront VPC origin to an internal NLB (phase C3b) | a public NLB + a secret header from CloudFront                  |
+| Manifests               | Kustomize (built into `kubectl`)                       | a Helm chart                                                    |
+| Frontend                | S3 + CloudFront                                        | an nginx pod in the cluster                                     |
+
+### Why CodeBuild, and not GitOps?
+
+**The problem.** The cluster's API (what `kubectl` talks to) is not open to the internet: it accepts only my own IP
+address. A GitHub Actions job runs on one of GitHub's machines, with a different address every time, so it cannot
+reach the cluster.
+
+**The solution here.** GitHub Actions does not deploy; it only asks AWS to start a **CodeBuild** build. That build is
+a small machine that AWS starts for a few minutes **inside our own network** (the VPC). From there it reaches the
+cluster through its private address, runs the migration and `kubectl apply`, and disappears. The API stays closed, no
+key is stored anywhere, and the build has rights in one namespace only.
+
+**What GitOps would do.** With Argo CD nobody comes in from outside at all: a program inside the cluster watches the
+git repository and applies what changed. It solves the same problem from the other side, and adds two things a push
+deploy does not have: a change made by hand in the cluster is put back, and a rollback is a `git revert`.
+
+**So why not GitOps here?** Not because it is worse. For a new project it would usually be my first choice, and the
+three later projects use it ([Feedback Insights](https://github.com/SziNo/feedback-insights-cloud-native),
+[Timeledger](https://github.com/SziNo/timeledger-cloud-native),
+[Dishpatch](https://github.com/SziNo/dishpatch-cloud-native)). This project shows the **other** model on purpose, done
+safely: many companies deploy by push, and the two can only be compared by building both.
+
+| Alternative                            | Why not here                                                                                                                                      |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| GitOps with Argo CD                    | the better default for a new project; the later projects show it. Its price: Argo CD's pods run all the time, and every deploy is a commit in git |
+| Open the cluster's API to the internet | simple, and every call would still need AWS credentials, but any future bug of the API server could be reached by anyone                          |
+| Open it only to GitHub's addresses     | thousands of addresses, shared by everybody's GitHub jobs: a filter that lets in every GitHub user                                                |
+| A GitHub runner of our own in the VPC  | dangerous in a public repository: a stranger's pull request could run its code on it, inside our network                                          |
+| Deploy from my laptop                  | then the pipeline ends at the image, and the deploy is a manual step                                                                              |
+
+**When to choose which:** push with CodeBuild when one pipeline should do everything in order (image, migration,
+rollout, frontend) behind one approval, and the team does not want to run Argo CD. GitOps when there are several apps
+or clusters, when git must be the only truth, or when nobody outside may have any right on the cluster. More detail:
+[docs/project-notes.md](docs/project-notes.md), "CodeBuild or GitOps".
 
 ## Roadmap
 
@@ -295,6 +334,7 @@ do not start a second run by hand after such a merge.
 
 ```bash
 ./scripts/smoke-test.sh                    # the internal Gateway is tested from a pod inside the VPC
+./scripts/ui.sh urls                       # every address: the app, Grafana
 ```
 
 **The app in a browser:**
@@ -337,7 +377,7 @@ kubectl auth can-i create deployments -n helpdesk --as=check --as-group=helpdesk
 kubectl auth can-i get secrets        -n helpdesk --as=check --as-group=helpdesk-deployers   # no
 ```
 
-**The dashboard:**
+**The dashboard** (`./scripts/ui.sh grafana` does both lines):
 
 ```bash
 terraform -chdir=terraform/platform output -raw grafana_admin_password    # user: admin
@@ -359,16 +399,10 @@ CloudFront distributions included.
   (the deletion spreading to CloudFront's edge locations), not stuck:
   `aws cloudfront list-vpc-origins --query "VpcOriginList.Items[].{id:Id,status:Status}" --output table`.
 - **"The tagging API still lists N resources"** right after a teardown is normal: it forgets deleted resources only
-  after a while. The real check is the list above it, which asks each service directly. To be sure:
+  after a while. The real check asks every service about its own resources:
 
   ```bash
-  R=eu-west-1
-  aws ec2 describe-instances --region $R --filters Name=instance-state-name,Values=pending,running,stopping,stopped \
-    --query 'Reservations[].Instances[].InstanceId' --output text          # empty
-  aws ec2 describe-volumes --region $R --query 'Volumes[].VolumeId' --output text                   # empty
-  aws elbv2 describe-load-balancers --region $R --query 'LoadBalancers[].LoadBalancerName' --output text   # empty
-  aws rds describe-db-instances --region $R --query 'DBInstances[].DBInstanceIdentifier' --output text     # empty
-  aws cloudfront list-distributions --query 'DistributionList.Items[].Id' --output text             # None
+  ./scripts/leftovers.sh                   # none everywhere; the account's GitHub OIDC provider may stay
   ```
 
 ### 9. Cost guardian (on while you build, off at the end)
@@ -528,10 +562,8 @@ The application's history (MERN → Django, what changed and why): [docs/app-his
   which the default `TRUSTED_PROXY_CIDRS` already trusts, and the NLB can be reached only through
   CloudFront: to be checked in the live phase (H).
 - **Staff in the app.** Staff answer in the Django admin; there is no staff view in the React app.
-- **Two pods on one node, with a single apps node.** The backend's spread by node (`maxSkew: 1`) counts only the
-  nodes that exist: with one apps node both pods may land on it. `minDomains: 2` would make the second pod wait for
-  a second node, which Karpenter starts. Not added without a live run to see it; the live test always had two or more
-  apps nodes (Prometheus and Loki need one of their own).
+- **Two pods, two nodes: to be seen live.** `minDomains: 2` makes the second backend pod wait for a second apps node,
+  which Karpenter starts (the template's example). Added with the template update, not run on AWS yet.
 
 ## The platform underneath
 
