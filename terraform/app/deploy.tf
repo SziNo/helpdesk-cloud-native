@@ -242,6 +242,60 @@ data "aws_iam_policy_document" "github_deploy" {
     resources = [aws_codebuild_project.deploy.arn]
   }
 
+  # StartBuild can replace almost everything of the project for one build: its steps, its image, its role. Whoever
+  # held this role could then run anything inside the VPC. So every replacement is denied, except the one input the
+  # build has: COMMIT_SHA. One statement each: conditions inside ONE statement must all be true (AND), here any
+  # single one is enough. A Deny wins over the Allow above. The keys: AWS's service reference for CodeBuild.
+  statement {
+    sid       = "DenyOtherSteps"
+    effect    = "Deny"
+    actions   = ["codebuild:StartBuild"]
+    resources = [aws_codebuild_project.deploy.arn]
+
+    condition {
+      test     = "Bool"
+      variable = "codebuild:source.buildspec" # true: the call brings its own buildspec
+      values   = ["true"]
+    }
+  }
+
+  # Other variables are as dangerous as other steps: another GITHUB_REPOSITORY deploys a stranger's manifests, and
+  # BASH_ENV runs a file before every step. ForAnyValue: one name that is not COMMIT_SHA is enough.
+  statement {
+    sid       = "DenyOtherVariables"
+    effect    = "Deny"
+    actions   = ["codebuild:StartBuild"]
+    resources = [aws_codebuild_project.deploy.arn]
+
+    condition {
+      test     = "ForAnyValue:StringNotEquals"
+      variable = "codebuild:environment.environmentVariables.name"
+      values   = ["COMMIT_SHA"]
+    }
+  }
+
+  # Another image, another role, another source. Null = "false" means: the key IS in the call, whatever its value.
+  dynamic "statement" {
+    for_each = {
+      DenyAnotherImage  = "codebuild:environment.image"
+      DenyAnotherRole   = "codebuild:serviceRole"
+      DenyAnotherSource = "codebuild:source.location"
+    }
+
+    content {
+      sid       = statement.key
+      effect    = "Deny"
+      actions   = ["codebuild:StartBuild"]
+      resources = [aws_codebuild_project.deploy.arn]
+
+      condition {
+        test     = "Null"
+        variable = statement.value
+        values   = ["false"]
+      }
+    }
+  }
+
   # Read the build's log, to show it in the GitHub job.
   statement {
     sid       = "ReadTheBuildLog"
