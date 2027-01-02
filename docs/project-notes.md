@@ -2028,7 +2028,8 @@ EKS private endpoint ── the access entry: the build's role is in the Kuberne
 | One deploy at a time              | `concurrent_build_limit = 1`, `build_timeout = 20`                                          | parallel builds: two rollouts of the same Deployment would overlap                                                                                  |
 
 **A known limit:** whoever may assume the GitHub deploy role could start the build with an overridden buildspec (an
-API parameter that IAM cannot forbid). That role is assumable only by an approved job on `main`, the same trust as
+API parameter that IAM cannot forbid). (**Later:** it can; see "What the GitHub role may not change any more", near the
+end.) That role is assumable only by an approved job on `main`, the same trust as
 the template's admin apply role, so it adds no new door.
 
 **The cost:** a build is a few minutes on the smallest machine, a few cents each. No running cost: nothing runs
@@ -5441,19 +5442,21 @@ The tested version is the commit `2b836d5`. Nothing is lost: it stays in `main`'
 
 - **Only to build it:** `git switch -c tested 2b836d5`, then the README's walkthrough from that branch. The deploy
   still takes `main` (only `main` may use the `production` environment): the one difference there is `minDomains: 2`.
-- **To take the update back on `main`:** the update is one squashed commit, so one revert, in a pull request:
+- **To take the update back on `main`:** the update is one squashed commit, and the limits on the GitHub deploy role
+  came right after it in a second one ("deploy: the GitHub role may start the build only as it is"). Revert the later
+  one first, in one pull request:
 
 ```bash
 git switch main && git pull --ff-only && git switch -c back-to-tested
 git log --oneline -5                  # find the update: "Platform brought up to eks-platform-template 844c1a9"
-git revert <its hash>
+git revert <the later hash> <the update's hash>
 ```
 
 ### What the next live test must show
 
 1. `apply-all.sh` from an empty account, with no step by hand between the roots.
 2. `smoke-test.sh` passes with the internal Gateway ("called from a pod").
-3. The first deploy: the migration Job, then two backend pods on **two** nodes (`kubectl -n helpdesk get pods -o wide`).
+3. The first deploy starts (the GitHub role's five Deny statements must not match a normal start): the migration Job, then two backend pods on **two** nodes (`kubectl -n helpdesk get pods -o wide`).
 4. The second pod of a cluster with one apps node waits, and Karpenter starts a node for it (`minDomains`).
 5. The app itself: the README's step 7, the dashboard included.
 6. `teardown.sh` runs to the end with no delete by hand, the app once and first (1b), and `leftovers.sh` says none
@@ -5514,10 +5517,36 @@ team that already runs Argo CD. For a new project GitOps would be my first choic
 | A runner that lives for one job, in the cluster (Actions Runner Controller) | no runner left behind between jobs, but in a public repository the main risk stays: a stranger's pull request must never reach it. Worth a look in a private repository                       |
 | GitHub's own runners with a private network                                 | **not checked:** GitHub offers this on paid organization plans, as far as I know into an Azure network, not an AWS one. Look it up before repeating it                                        |
 
-### What is not perfect in the push deploy
+### What the GitHub role may not change any more
 
-The limit written down in C5b is still true: whoever holds the GitHub deploy role can start the build with other steps
-than the ones in `codebuild/deploy.yml` (`StartBuild` accepts a replacement buildspec). Only an approved job on `main`
-gets that role, and the build itself may touch one namespace only, so the damage has a border. C5b says that IAM
-cannot forbid it; AWS may have added conditions for it since. **Open point:** read CodeBuild's list of IAM condition
-keys before the next live test, and if there is one for the buildspec, deny the replacement in `github_deploy`.
+C5b wrote down a limit: whoever holds the GitHub deploy role can start the build with **other steps** than the ones in
+`codebuild/deploy.yml`, because `StartBuild` accepts a replacement buildspec, "an API parameter that IAM cannot
+forbid". The second half is not true any more: CodeBuild has IAM condition keys for the fields of the call. AWS
+publishes them in a file anyone can read, without signing in:
+
+```bash
+curl -fsS https://servicereference.us-east-1.amazonaws.com/v1/codebuild/codebuild.json |
+  jq -r '.Actions[] | select(.Name == "StartBuild") | .ActionConditionKeys[]'
+```
+
+`github_deploy` (`terraform/app/deploy.tf`) now denies every replacement that would matter:
+
+| Denied                        | The key                                           | Why                                                                                                                                             |
+| ----------------------------- | ------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| other steps                   | `codebuild:source.buildspec` is true              | the caller's own commands inside the VPC                                                                                                        |
+| any variable but `COMMIT_SHA` | `codebuild:environment.environmentVariables.name` | another `GITHUB_REPOSITORY` deploys a stranger's manifests; `BASH_ENV` runs a file before every step: as bad as other steps, and easy to forget |
+| another image                 | `codebuild:environment.image` is in the call      | an image can hold anything                                                                                                                      |
+| another role                  | `codebuild:serviceRole` is in the call            | more rights than the build's own role                                                                                                           |
+| another source                | `codebuild:source.location` is in the call        | the build takes no source (`NO_SOURCE`)                                                                                                         |
+
+| Decision                         | Chosen                                                                                               | Rejected                                                                                             |
+| -------------------------------- | ---------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| Deny or a condition on the Allow | Deny statements: a key that is missing from the call matches nothing, so a normal start goes through | a list of conditions on the Allow: shorter, but it depends on how CodeBuild sends a field nobody set |
+| One statement or five            | five: conditions in one statement must all be true together                                          | one: it would deny only a call that replaces everything at once                                      |
+
+**What is left:** an approved job on `main` can still deploy any commit of this repository; that is its job.
+
+**Not tested live.** The names and the types of the keys come from AWS's file; how CodeBuild fills them for this exact
+call can only be seen on AWS. If the first deploy fails with `AccessDenied ... with an explicit deny` on
+`codebuild:StartBuild`, one of these five is the reason: the message does not always say which, so take them out one
+by one.

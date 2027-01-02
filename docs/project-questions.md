@@ -1031,3 +1031,16 @@ Karpenter starts a node for it. The cost is a second small spot node for as long
 `Pending` if no second node can start.
 
 </details>
+
+**22.5** The GitHub role may only call `StartBuild` on one project. Why was that alone not enough?
+
+<details><summary>Answer</summary>
+
+Because `StartBuild` can replace the project's settings for that one build: its steps, its image, its role, its
+variables. "May only start it" was in truth "may run anything with the build's rights". The Deny statements on
+CodeBuild's condition keys close that: only `COMMIT_SHA` may be given.
+
+**The trap:** denying the buildspec and stopping there. A variable such as `BASH_ENV` makes bash run a file before
+every step, so the variables' names must be limited too.
+
+</details>
