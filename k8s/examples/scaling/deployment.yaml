@@ -1,0 +1,83 @@
+# A Deployment made for an HPA. Three things differ from a fixed-size one:
+#   1. NO `replicas:` field: the HPA owns the count. With the field, every `kubectl apply` (or Argo CD sync) would set
+#      it back, and the two would fight. (Removing it from a Deployment that already had it: see the guide, "Traps".)
+#   2. CPU and memory REQUESTS on every container: the HPA's "70 %" is 70 % of the request; without a request the HPA
+#      shows <unknown> and never scales. Karpenter sizes the new nodes from the requests too.
+#   3. A spread by node as a rule: when the HPA adds pods, they land on different nodes, and one spot interruption
+#      takes only one of them.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: example
+spec:
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: example
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0 # a new pod first, then an old one goes
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: example
+    spec:
+      # The Karpenter nodes (the NodePool labels them). With enable_karpenter = false there are none: remove this,
+      # and the pods run on the system nodes, which do not grow (guide 13, "Without Karpenter").
+      nodeSelector:
+        node-role: apps
+      topologySpreadConstraints:
+        # Spread evenly over the nodes: at most 1 pod more on a node than on the emptiest one (maxSkew: 1). It does
+        # NOT mean one pod per node: 6 pods on 2 nodes are 3 + 3 (seen in the second project's load test). A pod that
+        # would break the rule waits, and Karpenter starts a node for it.
+        # minDomains: 2: the scheduler counts only the nodes that EXIST. With one apps node the "emptiest node" is that
+        # node itself, so without minDomains both pods would stack on it and nothing would wait. With fewer than 2
+        # nodes it counts the emptiest as 0: the second pod waits, Karpenter starts a second node. Only with
+        # DoNotSchedule. The price: always at least 2 apps nodes while this app runs.
+        - maxSkew: 1
+          minDomains: 2
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: example
+          matchLabelKeys:
+            - pod-template-hash # count only this version's pods: a rollout is not blocked by the old ones
+        # Over the zones when possible: a preference, not a rule
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: example
+          matchLabelKeys:
+            - pod-template-hash
+      automountServiceAccountToken: false # this app does not call the Kubernetes API
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: app
+          image: app # your image (ECR, tagged with the commit SHA)
+          ports:
+            - name: http
+              containerPort: 8080
+          # The HPA measures against these: 250m requested, 70 % target -> a new pod above ~175m on average.
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              memory: 512Mi # memory limit = a hard ceiling; no CPU limit: throttling would hide the load from the HPA
+          readinessProbe: # a new pod gets traffic only when ready: the HPA's pods help only from then on
+            httpGet:
+              path: /readyz
+              port: http
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true

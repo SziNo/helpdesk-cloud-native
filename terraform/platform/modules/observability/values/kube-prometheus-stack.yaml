@@ -1,3 +1,4 @@
+# chart: https://prometheus-community.github.io/helm-charts kube-prometheus-stack kube_prometheus_stack_chart_version   (CI renders it with this file: .github/scripts/render-external-charts.sh)
 # kube-prometheus-stack on EKS: only what differs from the chart's defaults, and why.
 # The retention and the volume size come from Terraform (prometheus.tf: set).
 # Check a key against the chart: helm show values prometheus-community/kube-prometheus-stack --version <v> | grep -n <key>
@@ -61,6 +62,13 @@ grafana:
     passwordKey: admin-password
   persistence:
     enabled: false # dashboards and data sources come from code: nothing to keep
+  # Dashboards from ConfigMaps labelled grafana_dashboard=1 in EVERY namespace, not only monitoring: a project ships
+  # its dashboard with its app, in git (Argo CD may not write into monitoring, a platform namespace).
+  # Any namespace can add a dashboard this way; it shows nothing new: every dashboard reads the same data sources,
+  # which already see the whole cluster.
+  sidecar:
+    dashboards:
+      searchNamespace: ALL
   additionalDataSources:
     - name: Loki
       type: loki

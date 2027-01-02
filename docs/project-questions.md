@@ -31,6 +31,7 @@ The platform's questions (the cluster, Karpenter, the Gateway, Argo CD...) are i
 19. [Phase G: the Grafana dashboard](#19-phase-g-the-grafana-dashboard)
 20. [Phase H: the live test](#20-phase-h-the-live-test)
 21. [After the project: lessons from the next one](#21-after-the-project-lessons-from-the-next-one)
+22. [Brought up to the template; CodeBuild or GitOps](#22-brought-up-to-the-template-codebuild-or-gitops)
 
 ---
 
@@ -975,5 +976,58 @@ node. In the live test there were always two or more apps nodes, so the gap did 
 
 **The trap:** the phase H comment said "never two pods on the same node". `maxSkew: 1` means "even", not "one per
 node": 6 pods on 2 nodes are 3 + 3 (the next project's load test), and with one node it allows both pods on it.
+
+</details>
+
+---
+
+## 22. Brought up to the template; CodeBuild or GitOps
+
+Notes: "Brought up to the template" and "CodeBuild or GitOps"
+
+**22.1** An interviewer asks: "Why can GitHub Actions not just run `kubectl apply` on your cluster?"
+
+<details><summary>Answer</summary>
+
+Because the cluster's API accepts calls only from my own IP address, and a GitHub-hosted runner has another address
+in every job. Opening the API to everyone would work (every call still needs AWS credentials), but then any future bug
+of the API server can be reached from the internet. So GitHub only **starts** a CodeBuild build, and the build, which
+runs inside the VPC, talks to the API through its private endpoint.
+
+</details>
+
+**22.2** "And why CodeBuild, when everybody uses Argo CD?"
+
+<details><summary>Answer</summary>
+
+It was a choice, not a judgement: this project shows a push deploy done safely, the three later ones show GitOps. Both
+keep the API closed. Argo CD adds drift correction and a rollback by `git revert`, and nobody outside has a right on
+the cluster; its price is that it runs all the time, and that the order of things lives in sync waves. CodeBuild does
+everything in one readable script behind one approval and costs cents per build. For a new project, or for several
+apps, I would start with GitOps.
+
+**The trap:** "CodeBuild is the secure one". Argo CD solves the same network problem just as well. Security explains
+why it is not a plain GitHub job, not why it is not GitOps.
+
+</details>
+
+**22.3** The template's update merged into `teardown.sh` without a conflict. Why was the result still wrong?
+
+<details><summary>Answer</summary>
+
+Both sides had a block that destroys the app root, but in different places: here before the namespaces are deleted
+(1b), in the template after (2b). Git compares lines, not meaning: two blocks in two places do not conflict, so both
+stayed. After a merge, read the files where both sides solved the same problem, even if git is silent.
+
+</details>
+
+**22.4** `maxSkew: 1` was already there. What does `minDomains: 2` add, and what does it cost?
+
+<details><summary>Answer</summary>
+
+The scheduler compares only the nodes that exist. With one apps node, both pods may go there: nothing is uneven.
+`minDomains: 2` says that there must be at least two: until then the emptiest counts as 0, the second pod waits, and
+Karpenter starts a node for it. The cost is a second small spot node for as long as the app runs, and a pod that stays
+`Pending` if no second node can start.
 
 </details>
